@@ -27,6 +27,13 @@ type EnvironmentStore interface {
 	ActiveEnvironment(ctx context.Context, runID string) (*durable.RunEnvironment, error)
 }
 
+type evaluationSandboxKey struct{}
+
+type evaluationSandbox struct {
+	leaseID    string
+	generation int64
+}
+
 // SandboxEvaluator accepts a goal by running its deterministic command in the
 // run's sandbox. Exit code 0 maps to Passed, any other exit to Failed, and
 // dispatch/infrastructure failures to Error.
@@ -73,6 +80,11 @@ func (e SandboxEvaluator) Evaluate(
 	if env.SandboxID == "" {
 		return durable.EvaluationError, "", errors.New("run has no active sandbox")
 	}
+	ctx = context.WithValue(
+		ctx,
+		evaluationSandboxKey{},
+		evaluationSandbox{leaseID: env.LeaseID, generation: env.Generation},
+	)
 	out, err := e.Runner.RunCommand(ctx, env.SandboxID, command)
 	if err == nil {
 		return durable.EvaluationPassed, string(out), nil
@@ -110,11 +122,21 @@ func (r HTTPSandboxRunner) RunCommand(
 		RequestKey: "eval-" + sandboxID,
 		Script:     command,
 	}
+	if binding, ok := ctx.Value(evaluationSandboxKey{}).(evaluationSandbox); ok && binding.leaseID != "" {
+		req.LeaseID = binding.leaseID
+		req.Generation = binding.generation
+		req.RequestKey = "eval-" + binding.leaseID
+	}
 	if claim, ok := evaluationClaim(ctx); ok {
 		req.EvaluationWorkerID = claim.EvaluationClaimWorkerID
 		req.EvaluationEpoch = claim.EvaluationEpoch
 	}
 	op, err := r.Client.Exec(ctx, req)
+	if op != nil {
+		if verifyErr := verifyOperation(req, op); verifyErr != nil {
+			return nil, errors.Join(err, verifyErr)
+		}
+	}
 	if err != nil && uncertainSandboxExec(err) && ctx.Err() == nil {
 		op, err = r.reconcileCommand(ctx, req, op, err)
 	} else if err == nil && op != nil &&
@@ -155,6 +177,11 @@ func (r HTTPSandboxRunner) reconcileCommand(
 	if op == nil || op.ID == "" {
 		var err error
 		op, err = r.Client.Exec(ctx, req)
+		if op != nil {
+			if verifyErr := verifyOperation(req, op); verifyErr != nil {
+				return nil, errors.Join(execErr, err, verifyErr)
+			}
+		}
 		if err != nil {
 			execErr = errors.Join(execErr, err)
 			if !uncertainSandboxExec(err) || op == nil || op.ID == "" {
@@ -176,14 +203,26 @@ func (r HTTPSandboxRunner) reconcileCommand(
 	if err != nil {
 		return op, errors.Join(execErr, fmt.Errorf("query sandbox operation %s: %w", op.ID, err))
 	}
-	if receipt == nil || receipt.ID != op.ID || receipt.SandboxID != req.ID ||
-		receipt.RequestKey != req.RequestKey {
+	if receipt == nil || receipt.ID != op.ID {
 		return op, errors.Join(
 			execErr,
 			errors.New("sandbox-center reconciliation: mismatched operation receipt"),
 		)
 	}
+	if err = verifyOperation(req, receipt); err != nil {
+		return op, errors.Join(execErr, err)
+	}
 	return receipt, nil
+}
+
+func verifyOperation(req *sdk.ExecSandboxRequest, op *sdk.SandboxOperation) error {
+	legacyKey := req.LeaseID != "" && req.RequestKey == "eval-"+req.LeaseID &&
+		op.RequestKey == "eval-"+req.ID
+	if op.SandboxID != req.ID || (op.RequestKey != req.RequestKey && !legacyKey) ||
+		(req.LeaseID != "" && op.LeaseID != req.LeaseID) {
+		return errors.New("sandbox-center: mismatched operation receipt")
+	}
+	return nil
 }
 
 func uncertainSandboxExec(err error) bool {

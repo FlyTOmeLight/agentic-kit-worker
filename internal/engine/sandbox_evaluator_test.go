@@ -155,10 +155,12 @@ func TestHTTPSandboxRunnerVerdictMapping(t *testing.T) {
 			Runner: engine.HTTPSandboxRunner{
 				Client: stubSandboxClient{
 					op: &sdk.SandboxOperation{
-						ID:       "op-1",
-						Status:   sdk.SandboxOpSucceeded,
-						ExitCode: intPtr(0),
-						Output:   "{\"type\":\"init\",\"text\":\"1\"}\n{\"type\":\"stdout\",\"text\":\"PASS\\n\"}\n{\"type\":\"execution_complete\",\"exit_code\":0}\n",
+						ID:         "op-1",
+						SandboxID:  "sb-1",
+						RequestKey: "eval-sb-1",
+						Status:     sdk.SandboxOpSucceeded,
+						ExitCode:   intPtr(0),
+						Output:     "{\"type\":\"init\",\"text\":\"1\"}\n{\"type\":\"stdout\",\"text\":\"PASS\\n\"}\n{\"type\":\"execution_complete\",\"exit_code\":0}\n",
 					},
 				},
 			},
@@ -175,11 +177,13 @@ func TestHTTPSandboxRunnerVerdictMapping(t *testing.T) {
 			Runner: engine.HTTPSandboxRunner{
 				Client: stubSandboxClient{
 					op: &sdk.SandboxOperation{
-						ID:       "op-2",
-						Status:   sdk.SandboxOpFailed,
-						ExitCode: intPtr(2),
-						Output:   "{\"type\":\"init\",\"text\":\"2\"}\n{\"type\":\"stderr\",\"text\":\"FAIL: TestFoo\\n\"}\n{\"type\":\"error\",\"error\":{\"ename\":\"CommandExecError\",\"exit_code\":2}}\n",
-						Error:    "exit status 2",
+						ID:         "op-2",
+						SandboxID:  "sb-1",
+						RequestKey: "eval-sb-1",
+						Status:     sdk.SandboxOpFailed,
+						ExitCode:   intPtr(2),
+						Output:     "{\"type\":\"init\",\"text\":\"2\"}\n{\"type\":\"stderr\",\"text\":\"FAIL: TestFoo\\n\"}\n{\"type\":\"error\",\"error\":{\"ename\":\"CommandExecError\",\"exit_code\":2}}\n",
+						Error:      "exit status 2",
 					},
 				},
 			},
@@ -196,7 +200,7 @@ func TestHTTPSandboxRunnerVerdictMapping(t *testing.T) {
 			Runner: engine.HTTPSandboxRunner{
 				Client: stubSandboxClient{
 					op: &sdk.SandboxOperation{
-						ID:       "op-3",
+						ID: "op-3", SandboxID: "sb-1", RequestKey: "eval-sb-1",
 						Status:   sdk.SandboxOpFailed,
 						ExitCode: nil,
 						Output:   "{\"type\":\"init\",\"text\":\"3\"}\n",
@@ -226,6 +230,12 @@ func TestHTTPSandboxRunnerReconciliation(t *testing.T) {
 	forbidden := &serrors.Error{Status: 403, Code: "Forbidden", Message: "forbidden"}
 	mismatched := receipt(sdk.SandboxOpSucceeded, &zero)
 	mismatched.RequestKey = "another-command"
+	withoutID := receipt(sdk.SandboxOpUnknown, nil)
+	withoutID.ID = ""
+	wrongLease := receipt(sdk.SandboxOpSucceeded, &zero)
+	wrongLease.LeaseID = "other-lease"
+	unknownLease1 := receipt(sdk.SandboxOpUnknown, nil)
+	unknownLease1.LeaseID = "lease-1"
 
 	tests := []struct {
 		name       string
@@ -240,6 +250,7 @@ func TestHTTPSandboxRunnerReconciliation(t *testing.T) {
 		wantStatus durable.EvaluationStatus
 		wantOutput string
 		wantErr    error
+		leaseID    string
 	}{
 		{
 			name: "unknown queries original success", initial: unknown, execErr: unknownErr,
@@ -271,8 +282,44 @@ func TestHTTPSandboxRunnerReconciliation(t *testing.T) {
 		},
 		{
 			name: "unknown without ID replays same request", execErr: unknownErr,
-			replayed: receipt(sdk.SandboxOpSucceeded, &zero),
+			initial: withoutID, replayed: receipt(sdk.SandboxOpSucceeded, &zero),
 			wantExec: 2, wantStatus: durable.EvaluationPassed, wantOutput: "verified\n",
+		},
+		{
+			name: "initial legacy key for another lease is rejected", leaseID: "lease-1",
+			initial: wrongLease, wantExec: 1, wantStatus: durable.EvaluationError,
+		},
+		{
+			name: "replayed legacy key for another lease is rejected", leaseID: "lease-1",
+			execErr: io.EOF, replayed: wrongLease, wantExec: 2, wantStatus: durable.EvaluationError,
+		},
+		{
+			name: "queried legacy key for another lease is rejected", leaseID: "lease-1",
+			initial: unknownLease1, execErr: unknownErr, queried: wrongLease,
+			wantExec: 1, wantQuery: 1, wantStatus: durable.EvaluationError, wantOutput: "verified\n",
+		},
+		{
+			name:    "initial legacy key without lease is rejected",
+			leaseID: "lease-1",
+			initial: receipt(
+				sdk.SandboxOpSucceeded,
+				&zero,
+			),
+			wantExec:   1,
+			wantStatus: durable.EvaluationError,
+		},
+		{
+			name:       "replayed legacy key without lease is rejected",
+			leaseID:    "lease-1",
+			execErr:    io.EOF,
+			replayed:   receipt(sdk.SandboxOpSucceeded, &zero),
+			wantExec:   2,
+			wantStatus: durable.EvaluationError,
+		},
+		{
+			name: "queried legacy key without lease is rejected", leaseID: "lease-1",
+			initial: unknownLease1, execErr: unknownErr, queried: receipt(sdk.SandboxOpSucceeded, &zero),
+			wantExec: 1, wantQuery: 1, wantStatus: durable.EvaluationError, wantOutput: "verified\n",
 		},
 		{
 			name: "replay recovers ID then queries", execErr: io.EOF,
@@ -348,10 +395,15 @@ func TestHTTPSandboxRunnerReconciliation(t *testing.T) {
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
 			execCalls, queryCalls := 0, 0
+			keyID := "sb-1"
+			if test.leaseID != "" {
+				keyID = test.leaseID
+			}
 			client := stubSandboxClient{
 				exec: func(_ context.Context, req *sdk.ExecSandboxRequest) (*sdk.SandboxOperation, error) {
 					execCalls++
-					if req.ID != "sb-1" || req.RequestKey != "eval-sb-1" ||
+					if req.ID != "sb-1" || req.LeaseID != test.leaseID ||
+						req.RequestKey != "eval-"+keyID ||
 						req.Script != "go test ./..." {
 						t.Fatalf("changed evaluation request: %+v", req)
 					}
@@ -374,7 +426,9 @@ func TestHTTPSandboxRunnerReconciliation(t *testing.T) {
 				},
 			}
 			evaluator := engine.SandboxEvaluator{
-				Store:  stubEnvStore{env: &durable.RunEnvironment{SandboxID: "sb-1"}},
+				Store: stubEnvStore{
+					env: &durable.RunEnvironment{SandboxID: "sb-1", LeaseID: test.leaseID},
+				},
 				Runner: engine.HTTPSandboxRunner{Client: client},
 			}
 			status, output, err := evaluator.Evaluate(context.Background(),

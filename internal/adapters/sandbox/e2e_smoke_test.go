@@ -100,7 +100,7 @@ func TestSandboxBackendAgainstRealCenter(t *testing.T) {
 	t.Cleanup(func() {
 		closeCtx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
 		defer cancel()
-		if err := backend.Close(closeCtx); err != nil {
+		if err := backend.Close(closeCtx, sandboxAdapter.ReleaseDestroy); err != nil {
 			t.Errorf("close backend: %v", err)
 		}
 	})
@@ -180,7 +180,7 @@ func TestSandboxBackendAgainstRealCenter(t *testing.T) {
 	}
 
 	// Close releases the sandbox and marks the environment released.
-	if err = backend.Close(ctx); err != nil {
+	if err = backend.Close(ctx, sandboxAdapter.ReleaseDestroy); err != nil {
 		t.Fatal(err)
 	}
 	if _, err = store.ActiveEnvironment(ctx, run.ID); err == nil {

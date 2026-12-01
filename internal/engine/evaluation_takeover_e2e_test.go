@@ -151,14 +151,14 @@ func TestEvaluationTakeoverRealCluster(t *testing.T) {
 	}()
 
 	deadline := time.Now().Add(5 * time.Minute)
-	var sandboxID string
+	var sandboxID, leaseID string
 	for sandboxID == "" {
 		if time.Now().After(deadline) {
 			t.Fatal("original worker did not activate a sandbox in time")
 		}
 		env, envErr := store.ActiveEnvironment(ctx, run.ID)
 		if envErr == nil && env.SandboxID != "" {
-			sandboxID = env.SandboxID
+			sandboxID, leaseID = env.SandboxID, env.LeaseID
 			continue
 		}
 		if envErr != nil && !errors.Is(envErr, durable.ErrNotFound) {
@@ -180,7 +180,7 @@ func TestEvaluationTakeoverRealCluster(t *testing.T) {
 		var status string
 		if err := cluster.Store.DB().WithContext(ctx).
 			Raw("SELECT status FROM sandbox_operation WHERE sandbox_id = ? AND request_key = ?",
-				sandboxID, "eval-"+sandboxID).
+				sandboxID, "eval-"+leaseID).
 			Scan(&status).Error; err != nil {
 			t.Fatal(err)
 		}

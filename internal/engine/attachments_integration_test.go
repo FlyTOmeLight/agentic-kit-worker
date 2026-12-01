@@ -891,7 +891,13 @@ func TestArtifactFilesFreshSandboxShowsHistoricalPath(t *testing.T) {
 			writes.Add(1)
 			_ = json.NewEncoder(w).
 				Encode(sdk.SandboxOperation{ID: "write", Status: sdk.SandboxOpSucceeded, ExitCode: new(0)})
-		case r.Method == http.MethodDelete && strings.HasPrefix(sandboxID, "sandbox-"):
+		case r.Method == http.MethodPost && strings.HasSuffix(sandboxID, "/release"):
+			sandboxID = strings.TrimSuffix(sandboxID, "/release")
+			var input sdk.ReleaseSandboxRequest
+			if err := json.NewDecoder(r.Body).Decode(&input); err != nil ||
+				!input.ForceDestroy || input.LeaseID != "lease-"+sandboxID || input.Generation != 1 {
+				t.Errorf("unexpected fresh workspace release: %+v, %v", input, err)
+			}
 			released.Add(1)
 			_ = json.NewEncoder(w).Encode(sdk.Sandbox{ID: sandboxID, Status: sdk.SandboxStatusDestroyed})
 		default:

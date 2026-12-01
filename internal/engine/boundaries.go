@@ -688,7 +688,7 @@ func (s *execution) awaitExternal(
 type environmentBackend interface {
 	Released() bool
 	Detach()
-	Close(context.Context) error
+	Close(context.Context, sandboxAdapter.ReleaseMode) error
 }
 
 type sessionCloser interface {
@@ -705,18 +705,18 @@ func finishSessions(ctx context.Context, bindings map[string]Binding) {
 	closing.Wait()
 }
 
-func finishEnvironments(ctx context.Context, bindings map[string]Binding, release bool) {
+func finishEnvironments(ctx context.Context, bindings map[string]Binding, mode sandboxAdapter.ReleaseMode) {
 	for _, binding := range bindings {
 		backend, ok := binding.Tool.(environmentBackend)
 		if !ok || backend.Released() {
 			continue
 		}
-		if !release {
+		if mode == sandboxAdapter.ReleaseDetach {
 			backend.Detach()
 			continue
 		}
 		releaseCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
-		_ = backend.Close(releaseCtx)
+		_ = backend.Close(releaseCtx, mode) // Backend logs release failures with the lease binding.
 		cancel()
 	}
 }

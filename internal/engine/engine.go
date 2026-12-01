@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"sort"
 	"strings"
 	"time"
@@ -17,6 +18,8 @@ import (
 	"github.com/cloudwego/eino/components/tool"
 	"github.com/cloudwego/eino/compose"
 	"github.com/cloudwego/eino/schema"
+
+	sandboxAdapter "github.com/FlyTOmeLight/agentic-kit-worker/internal/adapters/sandbox"
 )
 
 type Binding struct {
@@ -42,6 +45,8 @@ type RunContext struct {
 	Epoch       int64
 	OwnerID     string
 	TenantID    string
+	ProjectID   string
+	SessionID   string
 	GoalID      string
 	ParentRunID string
 }
@@ -101,20 +106,47 @@ func (e *Engine) Execute(ctx context.Context, run *durable.Run) error {
 	return e.execute(ctx, run, nil)
 }
 
-func (e *Engine) execute(ctx context.Context, run *durable.Run, beforeRelease func() bool) error {
+func (e *Engine) execute(
+	ctx context.Context,
+	run *durable.Run,
+	beforeRelease func(*durable.Run) (sandboxAdapter.ReleaseMode, *durable.Run),
+) error {
 	var bindings map[string]Binding
 	defer func() {
-		release := beforeRelease == nil
-		defer func() { finishEnvironments(context.WithoutCancel(ctx), bindings, release) }()
-		defer func() { finishSessions(context.WithoutCancel(ctx), bindings) }()
-		if beforeRelease != nil {
-			release = beforeRelease()
+		cleanupCtx := context.WithoutCancel(ctx)
+		var current *durable.Run
+		if beforeRelease != nil || len(bindings) > 0 {
+			readCtx, cancel := context.WithTimeout(cleanupCtx, goalCommitTimeout)
+			latest, err := e.Store.Get(readCtx, run.OwnerID, run.ID)
+			cancel()
+			if err != nil {
+				slog.WarnContext(
+					cleanupCtx,
+					"reload run for sandbox release failed",
+					"runID",
+					run.ID,
+					"err",
+					err,
+				)
+			} else if latest.Epoch == run.Epoch || latest.Status == durable.Canceled {
+				current = latest
+			}
 		}
+		mode := runReleaseMode(current)
+		if beforeRelease != nil {
+			var claim *durable.Run
+			mode, claim = beforeRelease(current)
+			if claim != nil {
+				cleanupCtx = sandboxAdapter.WithReleaseEvaluationClaim(cleanupCtx, claim)
+			}
+		}
+		finishSessions(cleanupCtx, bindings)
+		finishEnvironments(cleanupCtx, bindings, mode)
 	}()
 	ctx = context.WithValue(ctx, executionKey{}, Execution{RunID: run.ID, Epoch: run.Epoch})
-	tenantID := ""
+	var tenantID, projectID string
 	if run.Scope != nil {
-		tenantID = run.Scope.TenantID
+		tenantID, projectID = run.Scope.TenantID, run.Scope.ProjectID
 	}
 	ctx = WithRunContext(ctx, RunContext{
 		RunID:       run.ID,
@@ -122,6 +154,8 @@ func (e *Engine) execute(ctx context.Context, run *durable.Run, beforeRelease fu
 		Epoch:       run.Epoch,
 		OwnerID:     run.OwnerID,
 		TenantID:    tenantID,
+		ProjectID:   projectID,
+		SessionID:   run.SessionID,
 		GoalID:      run.GoalID,
 		ParentRunID: run.ParentRunID,
 	})
@@ -160,6 +194,16 @@ func (e *Engine) execute(ctx context.Context, run *durable.Run, beforeRelease fu
 	}
 	llm, bindings, err := e.Build(ctx, e.Store, run.Spec)
 	if err != nil {
+		var deferrable interface{ Deferrable() bool }
+		if errors.As(err, &deferrable) && deferrable.Deferrable() {
+			deferCtx := ctx
+			if errors.Is(ctx.Err(), context.DeadlineExceeded) && !time.Now().Before(run.Deadline) {
+				var cancel context.CancelFunc
+				deferCtx, cancel = context.WithTimeout(context.WithoutCancel(ctx), goalCommitTimeout)
+				defer cancel()
+			}
+			return e.Store.Defer(deferCtx, run.Lease(), s.encode(), err.Error(), time.Second)
+		}
 		var retryable interface{ Retryable() bool }
 		if errors.As(err, &retryable) && retryable.Retryable() {
 			return e.Store.Retry(

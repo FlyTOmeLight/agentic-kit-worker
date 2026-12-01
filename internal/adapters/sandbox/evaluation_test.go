@@ -31,8 +31,11 @@ func (client evaluationClient) Renew(ctx context.Context, req *sdk.RenewSandboxR
 	return client.renew(ctx, req)
 }
 
-func (client evaluationClient) Release(ctx context.Context, id string) (*sdk.Sandbox, error) {
-	return client.release(ctx, id)
+func (client evaluationClient) ReleaseWithOptions(
+	ctx context.Context,
+	req *sdk.ReleaseSandboxRequest,
+) (*sdk.Sandbox, error) {
+	return client.release(ctx, req.ID)
 }
 
 func evaluationStore(t *testing.T) *durable.Store {
@@ -319,7 +322,9 @@ func TestResumeEvaluationRenewsDetachesAndCloses(t *testing.T) {
 	}
 	select {
 	case req := <-renewed:
-		if req.ID != env.SandboxID || req.Revision != 8 || req.RequestKey != env.RequestKey+":renew:8" {
+		if req.ID != env.SandboxID || req.LeaseID != env.LeaseID || req.Generation != env.Generation ||
+			req.Revision != 8 ||
+			req.RequestKey != env.RequestKey+":renew:8" {
 			t.Fatalf("renew request = %+v", req)
 		}
 	case <-time.After(3 * time.Second):
@@ -343,10 +348,14 @@ func TestResumeEvaluationRenewsDetachesAndCloses(t *testing.T) {
 	if err != nil || *current != *env {
 		t.Fatalf("attachment changed environment: env=%+v err=%v", current, err)
 	}
-	if err = backend.Close(context.Background()); err != nil {
+	if err = backend.Close(context.Background(), ReleaseDestroy); err != nil {
 		t.Fatal(err)
 	}
-	if err = backend.Close(context.Background()); err != nil || releases != 1 || !backend.Released() {
+	if err = backend.Close(
+		context.Background(),
+		ReleaseDestroy,
+	); err != nil || releases != 1 ||
+		!backend.Released() {
 		t.Fatalf("close: err=%v releases=%d", err, releases)
 	}
 	current, err = store.GetEnvironment(context.Background(), run.ID, env.RequestKey)
@@ -368,7 +377,7 @@ func TestResumeEvaluationFailedReleasePreservesEnvironment(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(backend.Detach)
-	if err = backend.Close(context.Background()); !errors.Is(err, failure) {
+	if err = backend.Close(context.Background(), ReleaseDestroy); !errors.Is(err, failure) {
 		t.Fatalf("release error lost: %v", err)
 	}
 	current, err := store.ActiveEnvironment(context.Background(), run.ID)
@@ -427,7 +436,7 @@ func TestResumeEvaluationClosesAfterTerminalGoalRejectsRenewal(t *testing.T) {
 			if renewals != 1 {
 				t.Fatalf("renewals = %d, want one rejected attempt", renewals)
 			}
-			if err = backend.Close(ctx); err != nil || releases != 1 {
+			if err = backend.Close(ctx, ReleaseDestroy); err != nil || releases != 1 {
 				t.Fatalf("cleanup after rejected renewal: err=%v releases=%d", err, releases)
 			}
 			if _, err = store.ActiveEnvironment(ctx, run.ID); !errors.Is(err, durable.ErrNotFound) {

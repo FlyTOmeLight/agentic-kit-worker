@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"os/exec"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -43,9 +44,20 @@ func TestEvaluationRecoveryChild(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, err = client.Sandboxes.Exec(ctx, &sdk.ExecSandboxRequest{
-		ID: "sb-recovery", RequestKey: "eval-sb-recovery", Script: "true",
-	})
+	if os.Getenv("EVALUATION_RECOVERY_LEGACY") == "1" {
+		env, err := store.ActiveEnvironment(ctx, run.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = client.Sandboxes.Exec(ctx, &sdk.ExecSandboxRequest{
+			ID: env.SandboxID, RequestKey: "eval-" + env.SandboxID, Script: "true",
+			EvaluationWorkerID: run.EvaluationClaimWorkerID, EvaluationEpoch: run.EvaluationEpoch,
+		})
+		t.Fatalf("legacy worker should be killed during execution for run %s: %v", run.ID, err)
+	}
+	evaluator := engine.SandboxEvaluator{Store: store, Runner: engine.HTTPSandboxRunner{Client: client.Sandboxes}}
+	_, _, err = evaluator.Evaluate(engine.WithEvaluationClaim(ctx, run),
+		durable.EvaluatorSpec{Kind: durable.EvaluatorCommand, Config: "true"}, run)
 	t.Fatalf("worker should be killed during execution for run %s: %v", run.ID, err)
 }
 
@@ -153,10 +165,48 @@ func TestStoredEvaluationAdvancesWithoutSandbox(t *testing.T) {
 }
 
 func TestEvaluationRecoversAfterWorkerKilled(t *testing.T) {
+	t.Run("legacy single-use Succeeded", func(t *testing.T) {
+		testEvaluationRecoversAfterWorkerKilled(t, sdk.SandboxOpSucceeded)
+	})
+	t.Run("legacy single-use Unknown", func(t *testing.T) {
+		testEvaluationRecoversAfterWorkerKilled(t, sdk.SandboxOpUnknown)
+	})
+	t.Run("failed returns to idle", func(t *testing.T) {
+		testEvaluationRecoversAfterWorkerKilled(t, sdk.SandboxOpFailed)
+	})
+}
+
+func testEvaluationRecoversAfterWorkerKilled(t *testing.T, operationStatus string) {
+	t.Helper()
 	store, dsn := testDB(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
-	run := submit(t, store, "acceptance", durable.ReadOnly)
+	workerCtx, stopWorker := context.WithCancel(ctx)
+	defer stopWorker()
+	returnIdle := operationStatus == sdk.SandboxOpFailed
+	var idleTTL int64
+	wantEvaluation, wantGoal := durable.EvaluationPassed, durable.GoalComplete
+	exitCode := new(0)
+	requestKey := "eval-sb-recovery"
+	wantQueries := int32(0)
+	if returnIdle {
+		idleTTL = 30
+		wantEvaluation, wantGoal = durable.EvaluationFailed, durable.GoalActive
+		exitCode = new(1)
+		requestKey = "eval-lease-recovery"
+	}
+	if operationStatus == sdk.SandboxOpUnknown {
+		wantEvaluation, wantGoal = durable.EvaluationError, durable.GoalActive
+		exitCode = nil
+		wantQueries = 1
+	}
+	run := submit(t, store, "acceptance", durable.ReadOnly, func(spec *durable.Spec) {
+		spec.Filesystem = &durable.FilesystemBinding{
+			Provider:       "Sandbox",
+			Workspace:      "/workspace",
+			IdleTTLSeconds: idleTTL,
+		}
+	})
 	goal, _, err := store.CreateGoal(ctx, durable.Goal{
 		OwnerID: "owner", SessionID: run.SessionID, RequestKey: "recover-goal",
 		RequestHash: "recover-goal", Objective: "accept the result",
@@ -194,12 +244,11 @@ func TestEvaluationRecoversAfterWorkerKilled(t *testing.T) {
 
 	entered := make(chan struct{})
 	released := make(chan struct{}, 1)
-	var requests, dispatches atomic.Int32
-	zero := 0
+	var requests, dispatches, queries atomic.Int32
 	operation := sdk.SandboxOperation{
 		ID: "op-recovery", SandboxID: "sb-recovery", LeaseID: "lease-recovery",
-		RequestKey: "eval-sb-recovery", Kind: "command", Status: sdk.SandboxOpSucceeded,
-		ExitCode: &zero, Output: "passed",
+		RequestKey: requestKey, Kind: "command", Status: operationStatus,
+		ExitCode: exitCode, Output: "stored result",
 	}
 	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
 		writer.Header().Set("Content-Type", "application/json")
@@ -212,6 +261,7 @@ func TestEvaluationRecoversAfterWorkerKilled(t *testing.T) {
 					Status:     sdk.SandboxStatusActive,
 					LeaseID:    "lease-recovery",
 					Generation: 1,
+					Reusable:   returnIdle,
 				},
 				Lease: &sdk.SandboxLease{
 					ID:                "lease-recovery",
@@ -235,27 +285,49 @@ func TestEvaluationRecoversAfterWorkerKilled(t *testing.T) {
 				Encode(sdk.SandboxLease{ID: "lease-recovery", Revision: input.Revision, Status: "Active", HardExpiresAt: time.Now().Add(3 * time.Second)})
 		case request.Method == http.MethodPost && request.URL.Path == "/v1/sandboxes/sb-recovery/operations":
 			var input sdk.ExecSandboxRequest
-			if err := json.NewDecoder(request.Body).
-				Decode(&input); err != nil || input.RequestKey != operation.RequestKey ||
-				input.Script != "true" {
+			call := requests.Add(1)
+			key, leaseID, generation := "eval-lease-recovery", "lease-recovery", int64(1)
+			if call == 1 && !returnIdle {
+				key, leaseID, generation = requestKey, "", 0
+			}
+			if err := json.NewDecoder(request.Body).Decode(&input); err != nil || input.RequestKey != key ||
+				input.LeaseID != leaseID || input.Generation != generation || input.Script != "true" {
 				t.Errorf("unexpected evaluation request: %+v, %v", input, err)
 				writer.WriteHeader(http.StatusBadRequest)
 				return
 			}
-			if requests.Add(1) == 1 {
+			if call == 1 {
 				dispatches.Add(1)
 				close(entered)
 				<-request.Context().Done()
 				return
 			}
+			if operation.Status == sdk.SandboxOpUnknown {
+				writer.Header().Set("X-Sandbox-Operation-ID", operation.ID)
+				writer.WriteHeader(http.StatusBadGateway)
+				_, _ = writer.Write(
+					[]byte(`{"code":"OutcomeUnknown","message":"query original operation"}`),
+				)
+				return
+			}
 			_ = json.NewEncoder(writer).Encode(operation)
 		case request.Method == http.MethodGet && request.URL.Path == "/v1/sandboxes/sb-recovery/operations/op-recovery":
+			queries.Add(1)
 			_ = json.NewEncoder(writer).Encode(operation)
-		case request.Method == http.MethodDelete && request.URL.Path == "/v1/sandboxes/sb-recovery":
+		case request.Method == http.MethodPost && request.URL.Path == "/v1/sandboxes/sb-recovery/release":
+			var input sdk.ReleaseSandboxRequest
+			if err := json.NewDecoder(request.Body).
+				Decode(&input); err != nil || input.ForceDestroy == returnIdle || input.IdleTTLSeconds != idleTTL ||
+				input.LeaseID != "lease-recovery" || input.Generation != 1 || input.RunID != run.ID ||
+				input.RunEpoch != original.Epoch || input.WorkerID != "execution-worker" ||
+				input.EvaluationWorkerID != "worker-after-crash" ||
+				input.EvaluationEpoch != 2 {
+				t.Errorf("takeover release request = %+v, err=%v", input, err)
+			}
 			receipt, receiptErr := store.GetEvaluation(request.Context(), "owner", goal.ID, run.ID)
 			current, goalErr := store.GetGoal(request.Context(), "owner", goal.ID)
-			if receiptErr != nil || receipt.Status != durable.EvaluationPassed || goalErr != nil ||
-				current.Status != durable.GoalComplete {
+			if receiptErr != nil || receipt.Status != wantEvaluation || goalErr != nil ||
+				current.Status != wantGoal {
 				t.Errorf(
 					"release before persisted result: receipt=%+v goal=%+v errors=%v/%v",
 					receipt,
@@ -264,7 +336,23 @@ func TestEvaluationRecoversAfterWorkerKilled(t *testing.T) {
 					goalErr,
 				)
 			}
-			_, _ = fmt.Fprint(writer, `{"id":"sb-recovery","status":"Destroyed"}`)
+			status := sdk.SandboxStatusDestroyed
+			if returnIdle {
+				// Stop the replacement Worker before publishing Idle, which enables a new iteration.
+				stopWorker()
+				updated := store.DB().WithContext(request.Context()).Table("durable_run_environment").
+					Where("id = ? AND lease_id = ? AND generation = ? AND status = ?", env.ID, input.LeaseID, input.Generation, durable.EnvironmentActive).
+					Update("status", durable.EnvironmentIdle)
+				if updated.Error != nil || updated.RowsAffected != 1 {
+					t.Errorf(
+						"takeover idle projection rows=%d err=%v",
+						updated.RowsAffected,
+						updated.Error,
+					)
+				}
+				status = sdk.SandboxStatusIdle
+			}
+			_, _ = fmt.Fprintf(writer, `{"id":"sb-recovery","status":%q}`, status)
 			released <- struct{}{}
 		default:
 			t.Errorf("unexpected request: %s %s", request.Method, request.URL.Path)
@@ -280,6 +368,9 @@ func TestEvaluationRecoversAfterWorkerKilled(t *testing.T) {
 	child := exec.CommandContext(ctx, binary, "-test.run=^TestEvaluationRecoveryChild$")
 	child.Env = append(os.Environ(), "EVALUATION_RECOVERY_CHILD=1", "EVALUATION_RECOVERY_DSN="+dsn,
 		"EVALUATION_RECOVERY_RUN="+run.ID, "EVALUATION_RECOVERY_URL="+server.URL)
+	if !returnIdle {
+		child.Env = append(child.Env, "EVALUATION_RECOVERY_LEGACY=1")
+	}
 	if err = child.Start(); err != nil {
 		t.Fatal(err)
 	}
@@ -320,24 +411,36 @@ func TestEvaluationRecoversAfterWorkerKilled(t *testing.T) {
 		},
 	}
 	done := make(chan error, 1)
-	go func() { done <- worker.Run(ctx) }()
+	go func() { done <- worker.Run(workerCtx) }()
 	select {
 	case <-released:
 	case <-ctx.Done():
 		t.Fatal("replacement did not finish evaluation and release")
 	}
-	cancel()
+	stopWorker()
 	if err = <-done; !errors.Is(err, context.Canceled) {
 		t.Fatalf("worker exit: %v", err)
 	}
-	if dispatches.Load() != 1 || requests.Load() != 2 {
+	if dispatches.Load() != 1 || requests.Load() != 2 || queries.Load() != wantQueries {
 		t.Fatalf(
-			"requests=%d dispatches=%d, want replay without redispatch",
+			"requests=%d dispatches=%d queries=%d, want one dispatch and %d queries",
 			requests.Load(),
 			dispatches.Load(),
+			queries.Load(),
+			wantQueries,
 		)
 	}
-	if _, err = store.ActiveEnvironment(context.Background(), run.ID); !errors.Is(err, durable.ErrNotFound) {
-		t.Fatalf("environment not released: %v", err)
+	receipt, err := store.GetEvaluation(ctx, "owner", goal.ID, run.ID)
+	if err != nil || receipt.Status != wantEvaluation || !strings.HasPrefix(receipt.Output, operation.Output) ||
+		(operationStatus == sdk.SandboxOpUnknown && !strings.Contains(receipt.Output, "operation Unknown")) {
+		t.Fatalf("stored evaluation = %+v, %v", receipt, err)
+	}
+	stored, err := store.GetEnvironment(ctx, run.ID, env.RequestKey)
+	wantEnvironment := durable.EnvironmentReleased
+	if returnIdle {
+		wantEnvironment = durable.EnvironmentIdle
+	}
+	if err != nil || stored.Status != wantEnvironment {
+		t.Fatalf("environment=%+v err=%v, want %s", stored, err, wantEnvironment)
 	}
 }

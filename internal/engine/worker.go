@@ -8,6 +8,8 @@ import (
 
 	"github.com/FlyTOmeLight/agentic-kit-api/pkg/durable"
 	"github.com/FlyTOmeLight/server-go/logger"
+
+	sandboxAdapter "github.com/FlyTOmeLight/agentic-kit-worker/internal/adapters/sandbox"
 )
 
 type Worker struct {
@@ -22,7 +24,7 @@ type Worker struct {
 }
 
 type EvaluationEnvironment interface {
-	Close(context.Context) error
+	Close(context.Context, sandboxAdapter.ReleaseMode) error
 	Detach()
 }
 
@@ -106,10 +108,10 @@ func (w *Worker) execute(parent context.Context, run *durable.Run) {
 			}
 		}
 	}()
-	err := w.Engine.execute(ctx, run, func() bool {
+	err := w.Engine.execute(ctx, run, func(current *durable.Run) (sandboxAdapter.ReleaseMode, *durable.Run) {
 		cancel()
 		<-heartbeatDone
-		return w.advanceGoal(parent, run)
+		return w.advanceGoal(parent, current)
 	})
 	if err != nil && !errors.Is(err, context.Canceled) && !errors.Is(err, durable.ErrLeaseLost) && w.Log != nil {
 		w.Log.Errorf(parent, "run %s interrupted; lease expiry will trigger recovery: %v", run.ID, err)

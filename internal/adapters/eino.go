@@ -95,7 +95,7 @@ func (b *Builder) Build(
 		if environment != nil {
 			closeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
 			defer cancel()
-			err = errors.Join(err, environment.Close(closeCtx))
+			err = errors.Join(err, environment.Close(closeCtx, sandboxBackend.ReleaseDestroy))
 		}
 		closing.Wait()
 	}()
@@ -178,7 +178,7 @@ func (b *Builder) Build(
 		if err != nil {
 			return nil, nil, err
 		}
-		for _, base := range toolCtx.Tools {
+		for i, base := range toolCtx.Tools {
 			info, err := base.Info(ctx)
 			if err != nil {
 				return nil, nil, err
@@ -196,7 +196,7 @@ func (b *Builder) Build(
 				binding.Policy = durable.Unsafe
 			}
 			invokable := base.(tool.InvokableTool)
-			if environment != nil {
+			if environment != nil && i == 0 {
 				invokable = &sandboxTool{InvokableTool: invokable, Backend: environment}
 			}
 			binding.Tool = invokable
@@ -466,7 +466,7 @@ func buildSandboxBackend(
 	if err = backend.Ready(ctx); err != nil {
 		closeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
 		defer cancel()
-		return nil, errors.Join(err, backend.Close(closeCtx))
+		return nil, errors.Join(err, backend.Close(closeCtx, sandboxBackend.ReleaseDestroy))
 	}
 	return backend, nil
 }
@@ -481,10 +481,13 @@ func sandboxEnvironmentConfig(spec durable.Spec, rc engine.RunContext) sandboxBa
 		Token:     os.Getenv(spec.Filesystem.TokenEnv),
 		Workspace: spec.Filesystem.Workspace,
 		ProfileID: spec.Filesystem.ProfileID,
-		RequiredSave: (rc.GoalID != "" && rc.ParentRunID == "") ||
-			spec.Filesystem.RestoreFromSandboxID != "",
+		RequiredSave: rc.GoalID != "" || spec.Filesystem.RestoreFromSandboxID != "" ||
+			spec.Filesystem.PersistWorkspace,
 		RestoreFromSandboxID: spec.Filesystem.RestoreFromSandboxID,
 		TenantID:             tenantID,
+		ProjectID:            rc.ProjectID,
+		SessionID:            rc.SessionID,
+		IdleTTLSeconds:       spec.Filesystem.IdleTTLSeconds,
 		OwnerID:              rc.OwnerID,
 		AcquireKey:           fmt.Sprintf("%s:env:%d", rc.RunID, rc.Epoch),
 		RunID:                rc.RunID,

@@ -74,7 +74,6 @@ func TestWorkerEvaluatesGoalBeforeSandboxRelease(t *testing.T) {
 			stream: "{\"type\":\"stdout\",\"text\":\"partial\\n\"}", opError: "missing terminal event",
 			evaluation: durable.EvaluationError, goalStatus: durable.GoalActive,
 			output: "partial\n\nsandbox-center exec: missing command exit verdict: missing terminal event",
-			retain: true,
 		},
 		{
 			name: "receipt persistence fails", exitCode: &zero, opStatus: sdk.SandboxOpSucceeded,
@@ -160,7 +159,7 @@ func TestWorkerEvaluatesGoalBeforeSandboxRelease(t *testing.T) {
 								ID:         "sb-eval",
 								Status:     sdk.SandboxStatusActive,
 								LeaseID:    "lease-eval",
-								Generation: 1,
+								Generation: 1, Reusable: true,
 							},
 							Lease: &sdk.SandboxLease{
 								ID:            "lease-eval",
@@ -209,7 +208,9 @@ func TestWorkerEvaluatesGoalBeforeSandboxRelease(t *testing.T) {
 							writer.WriteHeader(http.StatusBadRequest)
 							return
 						}
-						if input.RequestKey != "eval-sb-eval" ||
+						if input.RequestKey != "eval-lease-eval" ||
+							input.LeaseID != "lease-eval" ||
+							input.Generation != 1 ||
 							input.Script != "go test ./..." {
 							t.Errorf("unexpected evaluation request: %+v", input)
 						}
@@ -230,12 +231,34 @@ func TestWorkerEvaluatesGoalBeforeSandboxRelease(t *testing.T) {
 							return
 						}
 						if err := json.NewEncoder(writer).Encode(sdk.SandboxOperation{
-							ID: "op-eval", Status: test.opStatus, ExitCode: test.exitCode,
-							Output: test.stream, Error: test.opError,
+							ID:         "op-eval",
+							Status:     test.opStatus,
+							ExitCode:   test.exitCode,
+							SandboxID:  "sb-eval",
+							LeaseID:    input.LeaseID,
+							RequestKey: input.RequestKey,
+							Output:     test.stream,
+							Error:      test.opError,
 						}); err != nil {
 							t.Errorf("write receipt: %v", err)
 						}
-					case request.Method == http.MethodDelete && request.URL.Path == "/v1/sandboxes/sb-eval":
+					case request.Method == http.MethodPost && request.URL.Path == "/v1/sandboxes/sb-eval/release":
+						var input sdk.ReleaseSandboxRequest
+						idle := test.evaluation == durable.EvaluationFailed
+						currentRun, loadErr := store.Get(request.Context(), "owner", run.ID)
+						if err := json.NewDecoder(request.Body).
+							Decode(&input); err != nil || loadErr != nil ||
+							input.LeaseID != "lease-eval" || input.Generation != 1 || input.RunID != run.ID ||
+							input.RunEpoch != currentRun.Epoch || input.WorkerID != "goal-worker" || input.ForceDestroy == idle ||
+							(input.IdleTTLSeconds == 60) != idle || input.EvaluationWorkerID != "goal-worker" ||
+							input.EvaluationEpoch != currentRun.EvaluationEpoch {
+							t.Errorf(
+								"release request = %+v, err=%v runErr=%v",
+								input,
+								err,
+								loadErr,
+							)
+						}
 						releaseCalls.Add(1)
 						receipt, err := store.GetEvaluation(
 							request.Context(),
@@ -259,7 +282,19 @@ func TestWorkerEvaluatesGoalBeforeSandboxRelease(t *testing.T) {
 								err,
 							)
 						}
-						fmt.Fprint(writer, `{"id":"sb-eval","status":"Destroyed"}`)
+						if idle {
+							if err := store.DB().
+								WithContext(request.Context()).
+								Table("durable_run_environment").
+								Where("run_id = ? AND lease_id = ?", run.ID, input.LeaseID).
+								Update("status", durable.EnvironmentIdle).
+								Error; err != nil {
+								t.Error(err)
+							}
+							fmt.Fprint(writer, `{"id":"sb-eval","status":"Idle"}`)
+						} else {
+							fmt.Fprint(writer, `{"id":"sb-eval","status":"Destroyed"}`)
+						}
 						released <- struct{}{}
 					default:
 						t.Errorf("unexpected request: %s %s", request.Method, request.URL.Path)
@@ -299,7 +334,7 @@ func TestWorkerEvaluatesGoalBeforeSandboxRelease(t *testing.T) {
 								RunID:      claim.RunID,
 								WorkerID:   claim.WorkerID,
 								Epoch:      claim.Epoch,
-								AcquireKey: environmentKey,
+								AcquireKey: environmentKey, IdleTTLSeconds: 60,
 							},
 						)
 						if err != nil {

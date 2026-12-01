@@ -10,6 +10,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
+	"net/http"
 	"path"
 	"strconv"
 	"strings"
@@ -18,6 +20,7 @@ import (
 
 	"github.com/FlyTOmeLight/agentic-kit-api/pkg/durable"
 	sdk "github.com/FlyTOmeLight/agentic-kit-api/sdk/go/agenticv1"
+	serrors "github.com/FlyTOmeLight/server-go/errors"
 	"github.com/cloudwego/eino/adk/filesystem"
 )
 
@@ -67,6 +70,9 @@ type Config struct {
 	ProfileID            string
 	TenantID             string
 	OwnerID              string
+	ProjectID            string
+	SessionID            string
+	IdleTTLSeconds       int64
 	AcquireKey           string
 	RunID                string
 	WorkerID             string
@@ -85,6 +91,9 @@ type Backend struct {
 	envID          string
 	sandboxID      string
 	leaseID        string
+	generation     int64
+	reusable       bool
+	closing        bool
 	revision       int64
 	released       bool
 	detached       bool
@@ -116,17 +125,28 @@ func New(ctx context.Context, store *durable.Store, cfg Config) (*Backend, error
 			return nil, errors.New("persistent sandbox workspace must be within /workspace")
 		}
 	}
+	client, err := sdk.NewClient(cfg.Endpoint, cfg.Token, nil)
+	if err != nil {
+		return nil, err
+	}
 	lease := durable.Lease{RunID: cfg.RunID, WorkerID: cfg.WorkerID, Epoch: cfg.Epoch}
 	env, err := store.PrepareEnvironment(ctx, lease, cfg.AcquireKey, cfg.ProfileID, 0)
 	if err != nil {
 		return nil, fmt.Errorf("record environment intent: %w", err)
 	}
-	client, err := sdk.NewClient(cfg.Endpoint, cfg.Token, nil)
-	if err != nil {
-		return nil, err
-	}
 	b := &Backend{cfg: cfg, store: store, client: client.Sandboxes}
 	if err = b.acquire(ctx, env); err != nil {
+		if env.Status == durable.EnvironmentPreparing && env.SandboxID == "" {
+			abandonCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
+			defer cancel()
+			if abandonErr := store.AbandonPreparingEnvironment(
+				abandonCtx,
+				lease,
+				env.RequestKey,
+			); abandonErr != nil {
+				err = errors.Join(err, fmt.Errorf("abandon environment intent: %w", abandonErr))
+			}
+		}
 		return nil, err
 	}
 	b.startRenewal()
@@ -167,19 +187,26 @@ func ResumeEvaluation(
 		!lease.HardExpiresAt.After(time.Now()) {
 		return nil, errors.New("evaluation sandbox binding is mismatched or expired")
 	}
+	var idleTTL int64
+	if run.Spec.Filesystem != nil {
+		idleTTL = run.Spec.Filesystem.IdleTTLSeconds
+	}
 	backend := &Backend{
 		cfg: Config{
-			AcquireKey:   env.RequestKey,
-			RunID:        run.ID,
-			Epoch:        run.Epoch,
-			WorkerID:     lease.WorkerID,
-			RequiredSave: sandbox.RequiredSave,
+			AcquireKey:     env.RequestKey,
+			RunID:          run.ID,
+			Epoch:          run.Epoch,
+			WorkerID:       lease.WorkerID,
+			RequiredSave:   sandbox.RequiredSave,
+			IdleTTLSeconds: idleTTL,
 		},
 		store:          store,
 		client:         client,
 		envID:          env.ID,
 		sandboxID:      sandbox.ID,
 		leaseID:        lease.ID,
+		generation:     sandbox.Generation,
+		reusable:       sandbox.Reusable,
 		revision:       lease.Revision,
 		expiresAt:      lease.HardExpiresAt,
 		evaluationOnly: true,
@@ -195,41 +222,103 @@ func (b *Backend) startRenewal() {
 	go b.renewLoop(renewCtx)
 }
 
-// Close stops lease renewal and releases the sandbox. The environment record
-// is only marked released after the center confirms destruction.
-func (b *Backend) Close(ctx context.Context) error {
+type ReleaseMode string
+
+const (
+	ReleaseDetach  ReleaseMode = "detach"
+	ReleaseDestroy ReleaseMode = "destroy"
+	ReleaseIdle    ReleaseMode = "idle"
+)
+
+type releaseEvaluationClaimKey struct{}
+
+// WithReleaseEvaluationClaim attaches the current evaluation claim to a release.
+func WithReleaseEvaluationClaim(ctx context.Context, run *durable.Run) context.Context {
+	return context.WithValue(ctx, releaseEvaluationClaimKey{}, run)
+}
+
+// Close stops renewal and submits the requested release to the center.
+func (b *Backend) Close(ctx context.Context, mode ReleaseMode) (err error) {
+	if mode == ReleaseDetach {
+		b.Detach()
+		return nil
+	}
 	b.mu.Lock()
 	if b.released {
 		b.mu.Unlock()
 		return nil
 	}
-	b.released = true
-	sandboxID := b.sandboxID
-	envID := b.envID
+	if b.closing {
+		b.mu.Unlock()
+		return errors.New("sandbox release already in progress")
+	}
+	b.closing = true
+	req := sdk.ReleaseSandboxRequest{
+		ID: b.sandboxID, LeaseID: b.leaseID, Generation: b.generation,
+		RunID: b.cfg.RunID, RunEpoch: b.cfg.Epoch, WorkerID: b.cfg.WorkerID,
+	}
+	envID, reusable := b.envID, b.reusable
 	b.mu.Unlock()
 
+	if mode == ReleaseIdle && reusable && b.cfg.IdleTTLSeconds > 0 {
+		req.IdleTTLSeconds = b.cfg.IdleTTLSeconds
+	} else {
+		mode = ReleaseDestroy
+		req.ForceDestroy = true
+	}
+	if claim, ok := ctx.Value(releaseEvaluationClaimKey{}).(*durable.Run); ok {
+		req.EvaluationWorkerID = claim.EvaluationClaimWorkerID
+		req.EvaluationEpoch = claim.EvaluationEpoch
+	}
+	defer func() {
+		b.mu.Lock()
+		b.closing = false
+		b.released = err == nil
+		b.mu.Unlock()
+		if err != nil {
+			slog.WarnContext(ctx, "sandbox release failed", "runID", req.RunID, "sandboxID", req.ID,
+				"leaseID", req.LeaseID, "generation", req.Generation, "mode", mode, "err", err)
+		}
+	}()
+
 	b.Detach()
-	if sandboxID == "" {
+	if req.ID == "" {
 		return nil
 	}
-	sandbox, err := b.client.Release(ctx, sandboxID)
+	var sandbox *sdk.Sandbox
+	if reusable || req.LeaseID != "" {
+		sandbox, err = b.client.ReleaseWithOptions(ctx, &req)
+	} else {
+		sandbox, err = b.client.Release(ctx, req.ID)
+	}
 	if err != nil {
 		return fmt.Errorf("release sandbox: %w", err)
 	}
-	if sandbox == nil || sandbox.ID != sandboxID {
+	if sandbox == nil || sandbox.ID != req.ID {
 		return errors.New("release sandbox returned no matching sandbox")
 	}
-	if sandbox.Status != sdk.SandboxStatusDestroyed || sandbox.RequiredSave || b.cfg.RequiredSave {
-		return nil
-	}
-	if envID != "" {
-		if err := b.store.MarkEnvironmentReleased(ctx, envID); err != nil {
-			env, readErr := b.store.GetEnvironment(ctx, b.cfg.RunID, b.cfg.AcquireKey)
-			if readErr == nil && env.ID == envID && env.Status == durable.EnvironmentReleased {
-				return nil
-			}
-			return fmt.Errorf("mark environment released: %w", err)
+	switch sandbox.Status {
+	case sdk.SandboxStatusIdle:
+		if mode != ReleaseIdle {
+			return errors.New("forced sandbox release returned an idle sandbox")
 		}
+		// The center projects Idle for the matching environment atomically.
+		return nil
+	case sdk.SandboxStatusSaveBlocked, sdk.SandboxStatusReleasing:
+		return nil
+	case sdk.SandboxStatusDestroyed:
+		if sandbox.RequiredSave || b.cfg.RequiredSave || envID == "" {
+			return nil
+		}
+	default:
+		return fmt.Errorf("unexpected sandbox status after release: %q", sandbox.Status)
+	}
+	if err := b.store.MarkEnvironmentReleased(ctx, envID); err != nil {
+		env, readErr := b.store.GetEnvironment(ctx, b.cfg.RunID, b.cfg.AcquireKey)
+		if readErr == nil && env.ID == envID && env.Status == durable.EnvironmentReleased {
+			return nil
+		}
+		return fmt.Errorf("mark environment released: %w", err)
 	}
 	return nil
 }
@@ -238,12 +327,13 @@ func (b *Backend) Detach() {
 	b.mu.Lock()
 	b.detached = true
 	b.mu.Unlock()
-	b.stopRenew()
-	<-b.renewDone
+	if b.stopRenew != nil {
+		b.stopRenew()
+		<-b.renewDone
+	}
 }
 
-// Released reports whether Close has already run, so the engine can release
-// the environment when a run finishes without knowing the concrete provider.
+// Released reports whether the center accepted the release.
 func (b *Backend) Released() bool {
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -256,6 +346,10 @@ func (b *Backend) acquire(ctx context.Context, env *durable.RunEnvironment) erro
 	view, err := b.client.Acquire(ctx, &sdk.AcquireSandboxRequest{
 		TenantID:             b.cfg.TenantID,
 		OwnerID:              b.cfg.OwnerID,
+		ProjectID:            b.cfg.ProjectID,
+		SessionID:            b.cfg.SessionID,
+		ReuseSession:         b.cfg.IdleTTLSeconds > 0,
+		IdleTTLSeconds:       b.cfg.IdleTTLSeconds,
 		RequestKey:           env.RequestKey,
 		ProfileID:            b.cfg.ProfileID,
 		WorkerID:             b.cfg.WorkerID,
@@ -266,15 +360,13 @@ func (b *Backend) acquire(ctx context.Context, env *durable.RunEnvironment) erro
 		RestoreFromSandboxID: b.cfg.RestoreFromSandboxID,
 	})
 	if err != nil {
-		return fmt.Errorf("acquire sandbox: %w", err)
+		return sandboxAcquireError(err)
 	}
 	if view == nil || view.Sandbox == nil || view.Sandbox.Status != sdk.SandboxStatusActive || view.Lease == nil ||
 		!view.Lease.HardExpiresAt.After(time.Now()) {
 		return errors.New("sandbox not active after acquire")
 	}
-	if view.Sandbox.RequiredSave != b.cfg.RequiredSave ||
-		view.Sandbox.RestoreFromSandboxID != b.cfg.RestoreFromSandboxID ||
-		(b.cfg.RestoreFromSandboxID != "" && view.Sandbox.ResumeCheckpoint == "") {
+	if !b.matchesWorkspace(view) {
 		return errors.New("sandbox workspace persistence binding does not match the request")
 	}
 	lease := durable.Lease{RunID: b.cfg.RunID, WorkerID: b.cfg.WorkerID, Epoch: b.cfg.Epoch}
@@ -287,11 +379,49 @@ func (b *Backend) acquire(ctx context.Context, env *durable.RunEnvironment) erro
 	b.mu.Lock()
 	b.sandboxID = view.Sandbox.ID
 	b.leaseID = view.Lease.ID
+	b.generation = view.Sandbox.Generation
+	b.reusable = view.Sandbox.Reusable
 	b.revision = view.Lease.Revision
 	b.expiresAt = view.Lease.HardExpiresAt
 	b.envID = activated.ID
 	b.mu.Unlock()
 	return nil
+}
+
+func (b *Backend) matchesWorkspace(view *sdk.SandboxView) bool {
+	sandbox := view.Sandbox
+	if sandbox.RequiredSave != b.cfg.RequiredSave {
+		return false
+	}
+	if view.Reused {
+		return sandbox.Reusable
+	}
+	if b.cfg.RestoreFromSandboxID != "" {
+		return sandbox.RestoreFromSandboxID == b.cfg.RestoreFromSandboxID && sandbox.ResumeCheckpoint != ""
+	}
+	if view.ResolvedRestoreSandboxID != "" {
+		return sandbox.ResumeCheckpoint != ""
+	}
+	return sandbox.RestoreFromSandboxID == ""
+}
+
+type acquirePendingError struct{ cause error }
+
+func (e *acquirePendingError) Error() string { return e.cause.Error() }
+
+func (e *acquirePendingError) Unwrap() error { return e.cause }
+
+func (e *acquirePendingError) Deferrable() bool { return true }
+
+func sandboxAcquireError(err error) error {
+	wrapped := fmt.Errorf("acquire sandbox: %w", err)
+	var apiErr *serrors.Error
+	if errors.As(err, &apiErr) &&
+		(apiErr.Status == http.StatusConflict || apiErr.Status == http.StatusServiceUnavailable) &&
+		(apiErr.Code == "SaveBlocked" || apiErr.Code == "NotReady") {
+		return &acquirePendingError{cause: wrapped}
+	}
+	return wrapped
 }
 
 func (b *Backend) renewLoop(ctx context.Context) {
@@ -316,7 +446,7 @@ func (b *Backend) renewLoop(ctx context.Context) {
 			b.mu.Unlock()
 			return
 		}
-		sandboxID := b.sandboxID
+		sandboxID, leaseID, generation := b.sandboxID, b.leaseID, b.generation
 		revision := b.revision + 1
 		acquireKey := b.cfg.AcquireKey
 		b.mu.Unlock()
@@ -324,6 +454,8 @@ func (b *Backend) renewLoop(ctx context.Context) {
 		renewCtx, cancel := context.WithDeadline(ctx, expiresAt)
 		lease, err := b.client.Renew(renewCtx, &sdk.RenewSandboxRequest{
 			ID:         sandboxID,
+			LeaseID:    leaseID,
+			Generation: generation,
 			Revision:   revision,
 			RequestKey: fmt.Sprintf("%s:renew:%d", acquireKey, revision),
 			TTLSeconds: leaseTTLSeconds,
@@ -363,11 +495,11 @@ func (b *Backend) executeScript(ctx context.Context, kind, script string) (*sdk.
 		b.mu.Unlock()
 		return nil, errors.New("evaluation attachment cannot dispatch tools")
 	}
-	if b.released || b.detached {
+	if b.released || b.closing || b.detached {
 		b.mu.Unlock()
 		return nil, errors.New("sandbox environment is no longer attached")
 	}
-	sandboxID := b.sandboxID
+	sandboxID, leaseID, generation := b.sandboxID, b.leaseID, b.generation
 	b.mu.Unlock()
 
 	key := operationID(ctx)
@@ -376,6 +508,8 @@ func (b *Backend) executeScript(ctx context.Context, kind, script string) (*sdk.
 	}
 	op, err := b.client.Exec(ctx, &sdk.ExecSandboxRequest{
 		ID:         sandboxID,
+		LeaseID:    leaseID,
+		Generation: generation,
 		RequestKey: kind + ":" + key,
 		Script:     script,
 	})

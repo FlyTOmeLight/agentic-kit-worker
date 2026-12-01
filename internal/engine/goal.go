@@ -6,6 +6,8 @@ import (
 	"time"
 
 	"github.com/FlyTOmeLight/agentic-kit-api/pkg/durable"
+
+	sandboxAdapter "github.com/FlyTOmeLight/agentic-kit-worker/internal/adapters/sandbox"
 )
 
 const (
@@ -13,104 +15,115 @@ const (
 	goalCommitTimeout = 30 * time.Second
 )
 
-// advanceGoal evaluates a terminal run and lets the control plane apply the
-// verdict. The run passed to execute is the claimed snapshot; its status is
-// stale after CommitBoundary, so the durable row is re-read first.
-func (w *Worker) advanceGoal(ctx context.Context, run *durable.Run) bool {
-	current, err := w.Engine.Store.Get(ctx, run.OwnerID, run.ID)
-	if err != nil {
-		w.logf("run %s reload for goal progress failed: %v", run.ID, err)
-		return false
+func runReleaseMode(run *durable.Run) sandboxAdapter.ReleaseMode {
+	switch {
+	case run == nil:
+		return sandboxAdapter.ReleaseDetach
+	case run.Status != durable.Completed:
+		return sandboxAdapter.ReleaseDestroy
+	case run.GoalID != "":
+		return sandboxAdapter.ReleaseDetach
+	default:
+		return sandboxAdapter.ReleaseIdle
 	}
-	if current.GoalID == "" || !current.Status.Terminal() {
-		return true
-	}
-	if current.EvaluationDeadline != nil {
-		claimed, claimErr := w.Engine.Store.ClaimEvaluation(ctx, w.ID, w.Lease, current.ID)
-		if claimErr != nil {
-			w.logf("run %s claim evaluation failed: %v", current.ID, claimErr)
-			return false
-		}
-		return w.withEvaluationLease(ctx, claimed, func(evalCtx context.Context) bool {
-			return w.advanceGoalState(evalCtx, claimed)
-		})
-	}
-	return w.advanceGoalState(ctx, current)
 }
 
-func (w *Worker) advanceGoalState(ctx context.Context, current *durable.Run) bool {
+func (w *Worker) advanceGoal(ctx context.Context, current *durable.Run) (sandboxAdapter.ReleaseMode, *durable.Run) {
+	if current == nil || current.GoalID == "" || !current.Status.Terminal() {
+		return runReleaseMode(current), nil
+	}
+	if current.EvaluationDeadline == nil {
+		return w.advanceGoalState(ctx, current), nil
+	}
+	claimed, err := w.Engine.Store.ClaimEvaluation(ctx, w.ID, w.Lease, current.ID)
+	if err != nil {
+		w.logf("run %s claim evaluation failed: %v", current.ID, err)
+		return runReleaseMode(current), nil
+	}
+	var mode sandboxAdapter.ReleaseMode
+	w.withEvaluationLease(ctx, claimed, func(evalCtx context.Context) {
+		mode = w.advanceGoalState(evalCtx, claimed)
+	})
+	return mode, claimed
+}
+
+func (w *Worker) advanceGoalState(ctx context.Context, current *durable.Run) sandboxAdapter.ReleaseMode {
+	fallback := runReleaseMode(current)
 	goal, err := w.Engine.Store.GetGoal(ctx, current.OwnerID, current.GoalID)
 	if err != nil {
 		w.logf("run %s load goal %s failed: %v", current.ID, current.GoalID, err)
-		return false
+		return fallback
 	}
 	if goal.Status != durable.GoalActive || goal.ActiveRunID != current.ID {
-		return true
+		return sandboxAdapter.ReleaseDestroy
 	}
-	// Acceptance only applies to work that completed. Failed or canceled runs
-	// carry no artifact worth checking and count as no progress.
-	if current.Status == durable.Completed && goal.Evaluator.Kind != durable.EvaluatorNone {
-		receipt, receiptErr := w.Engine.Store.GetEvaluation(ctx, current.OwnerID, goal.ID, current.ID)
-		if receiptErr == nil {
-			progressed := w.checkGoalProgress(ctx, current, goal)
-			return progressed && receipt.Status != durable.EvaluationError
-		}
-		if !errors.Is(receiptErr, durable.ErrNotFound) {
-			w.logf("run %s load evaluation failed: %v", current.ID, receiptErr)
-			return false
-		}
-		if goal.Budget.MaxWallClockSeconds > 0 {
-			var cancel context.CancelFunc
-			ctx, cancel = context.WithDeadline(
-				ctx,
-				goal.CreatedAt.Add(time.Duration(goal.Budget.MaxWallClockSeconds)*time.Second),
-			)
-			defer cancel()
-		}
-		status, output, evalErr := w.evaluate(ctx, goal.Evaluator, current)
-		if current.EvaluationEpoch > 0 && ctx.Err() != nil {
-			return false
-		}
-		if evalErr != nil {
-			status = durable.EvaluationError
-			if output == "" {
-				output = evalErr.Error()
-			} else {
-				output += "\n" + evalErr.Error()
-			}
-		}
-		commitCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), goalCommitTimeout)
-		if current.EvaluationEpoch > 0 {
-			_, err = w.Engine.Store.RecordClaimedEvaluation(commitCtx, current, status, output)
-		} else {
-			_, err = w.Engine.Store.RecordEvaluation(
-				commitCtx,
-				current.OwnerID,
-				goal.ID,
-				current.ID,
-				status,
-				output,
-			)
-		}
-		cancel()
-		if err != nil {
-			w.logf("run %s record evaluation failed: %v", current.ID, err)
-			return false
-		}
-		progressed := w.checkGoalProgress(ctx, current, goal)
-		return progressed && status != durable.EvaluationError
-	}
-	return w.checkGoalProgress(ctx, current, goal)
-}
 
-func (w *Worker) checkGoalProgress(ctx context.Context, run *durable.Run, goal *durable.Goal) bool {
+	var status durable.EvaluationStatus
+	if current.Status == durable.Completed && goal.Evaluator.Kind != durable.EvaluatorNone {
+		status, err = w.ensureEvaluation(ctx, current, goal)
+		if err != nil {
+			w.logf("run %s ensure evaluation failed: %v", current.ID, err)
+			return fallback
+		}
+	}
 	progressCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), goalCommitTimeout)
 	defer cancel()
-	if _, err := w.Engine.Store.CheckGoalProgress(progressCtx, run.OwnerID, goal.ID); err != nil {
-		w.logf("run %s goal %s progress check failed: %v", run.ID, goal.ID, err)
-		return false
+	updated, err := w.Engine.Store.CheckGoalProgress(progressCtx, current.OwnerID, goal.ID)
+	if err != nil {
+		w.logf("run %s goal %s progress check failed: %v", current.ID, goal.ID, err)
 	}
-	return true
+	if current.Status != durable.Completed || status == durable.EvaluationError {
+		return sandboxAdapter.ReleaseDestroy
+	}
+	if err != nil {
+		return fallback
+	}
+	if updated.Status == durable.GoalActive {
+		return sandboxAdapter.ReleaseIdle
+	}
+	return sandboxAdapter.ReleaseDestroy
+}
+
+func (w *Worker) ensureEvaluation(
+	ctx context.Context,
+	run *durable.Run,
+	goal *durable.Goal,
+) (durable.EvaluationStatus, error) {
+	receipt, err := w.Engine.Store.GetEvaluation(ctx, run.OwnerID, goal.ID, run.ID)
+	if err == nil {
+		return receipt.Status, nil
+	}
+	if !errors.Is(err, durable.ErrNotFound) {
+		return "", err
+	}
+	if goal.Budget.MaxWallClockSeconds > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithDeadline(
+			ctx,
+			goal.CreatedAt.Add(time.Duration(goal.Budget.MaxWallClockSeconds)*time.Second),
+		)
+		defer cancel()
+	}
+	status, output, evalErr := w.evaluate(ctx, goal.Evaluator, run)
+	if run.EvaluationEpoch > 0 && ctx.Err() != nil {
+		return "", ctx.Err()
+	}
+	if evalErr != nil {
+		status = durable.EvaluationError
+		if output == "" {
+			output = evalErr.Error()
+		} else {
+			output += "\n" + evalErr.Error()
+		}
+	}
+	commitCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), goalCommitTimeout)
+	defer cancel()
+	if run.EvaluationEpoch > 0 {
+		_, err = w.Engine.Store.RecordClaimedEvaluation(commitCtx, run, status, output)
+	} else {
+		_, err = w.Engine.Store.RecordEvaluation(commitCtx, run.OwnerID, goal.ID, run.ID, status, output)
+	}
+	return status, err
 }
 
 func (w *Worker) evaluate(
@@ -135,7 +148,7 @@ func (w *Worker) evaluate(
 	return w.Evaluator.Evaluate(evalCtx, spec, run)
 }
 
-func (w *Worker) withEvaluationLease(ctx context.Context, run *durable.Run, work func(context.Context) bool) bool {
+func (w *Worker) withEvaluationLease(ctx context.Context, run *durable.Run, work func(context.Context)) {
 	ctx, cancel := context.WithDeadline(ctx, *run.EvaluationDeadline)
 	defer cancel()
 	done := make(chan struct{})
@@ -158,44 +171,47 @@ func (w *Worker) withEvaluationLease(ctx context.Context, run *durable.Run, work
 			}
 		}
 	}()
-	release := work(ctx)
+	work(ctx)
 	cancel()
 	<-done
-	return release
 }
 
 func (w *Worker) recoverEvaluation(ctx context.Context, run *durable.Run) {
-	w.withEvaluationLease(ctx, run, func(evalCtx context.Context) bool {
-		receipt, receiptErr := w.Engine.Store.GetEvaluation(evalCtx, run.OwnerID, run.GoalID, run.ID)
+	w.withEvaluationLease(ctx, run, func(evalCtx context.Context) {
+		_, receiptErr := w.Engine.Store.GetEvaluation(evalCtx, run.OwnerID, run.GoalID, run.ID)
+		mode := sandboxAdapter.ReleaseDetach
 		switch {
 		case receiptErr == nil:
-			if receipt.Status == durable.EvaluationError || !w.advanceGoalState(evalCtx, run) {
-				return false
+			mode = w.advanceGoalState(evalCtx, run)
+			if mode == sandboxAdapter.ReleaseDetach {
+				return
 			}
 		case !errors.Is(receiptErr, durable.ErrNotFound):
 			w.logf("run %s load evaluation for recovery failed: %v", run.ID, receiptErr)
-			return false
+			return
 		}
 		if w.ResumeEvaluationEnvironment == nil {
 			w.logf("run %s cannot resume evaluation environment", run.ID)
-			return false
+			return
 		}
 		env, err := w.ResumeEvaluationEnvironment(evalCtx, run)
 		if err != nil {
 			w.logf("run %s resume evaluation environment failed: %v", run.ID, err)
-			return false
+			return
 		}
-		if receiptErr != nil && !w.advanceGoalState(evalCtx, run) {
+		if receiptErr != nil {
+			mode = w.advanceGoalState(evalCtx, run)
+		}
+		if mode == sandboxAdapter.ReleaseDetach {
 			env.Detach()
-			return false
+			return
 		}
 		releaseCtx, cancel := context.WithTimeout(context.WithoutCancel(evalCtx), goalCommitTimeout)
 		defer cancel()
-		if err = env.Close(releaseCtx); err != nil {
+		releaseCtx = sandboxAdapter.WithReleaseEvaluationClaim(releaseCtx, run)
+		if err = env.Close(releaseCtx, mode); err != nil {
 			w.logf("run %s release evaluation environment failed: %v", run.ID, err)
-			return false
 		}
-		return true
 	})
 }
 

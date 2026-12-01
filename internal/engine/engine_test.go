@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"os"
 	"strings"
@@ -13,12 +15,15 @@ import (
 	"time"
 
 	"github.com/FlyTOmeLight/agentic-kit-api/pkg/durable"
+	sdk "github.com/FlyTOmeLight/agentic-kit-api/sdk/go/agenticv1"
 	"github.com/cloudwego/eino/components/model"
 	"github.com/cloudwego/eino/components/tool"
 	"github.com/cloudwego/eino/schema"
 	"gorm.io/driver/postgres"
 	"gorm.io/gorm"
 
+	"github.com/FlyTOmeLight/agentic-kit-worker/internal/adapters"
+	sandboxAdapter "github.com/FlyTOmeLight/agentic-kit-worker/internal/adapters/sandbox"
 	"github.com/FlyTOmeLight/agentic-kit-worker/internal/engine"
 )
 
@@ -305,13 +310,15 @@ type closingTool struct {
 	fakeTool
 	released bool
 	closed   int
+	mode     sandboxAdapter.ReleaseMode
 }
 
 func (t *closingTool) Released() bool { return t.released }
 
 func (t *closingTool) Detach() {}
 
-func (t *closingTool) Close(context.Context) error {
+func (t *closingTool) Close(_ context.Context, mode sandboxAdapter.ReleaseMode) error {
+	t.mode = mode
 	t.closed++
 	t.released = true
 	return nil
@@ -336,8 +343,238 @@ func TestEngineReleasesEnvironmentBackendOnFinish(t *testing.T) {
 	if err := e.Execute(ctx, getClaim(t, s)); err != nil {
 		t.Fatal(err)
 	}
-	if env.closed != 1 {
-		t.Fatalf("environment backend must be closed once on finish, got %d", env.closed)
+	if env.closed != 1 || env.mode != sandboxAdapter.ReleaseIdle {
+		t.Fatalf("environment closed %d times with mode %q", env.closed, env.mode)
+	}
+}
+
+func TestEngineDestroysSandboxWhenRunDoesNotComplete(t *testing.T) {
+	for _, status := range []durable.Status{durable.Failed, durable.Canceled, durable.Blocked, durable.WaitingClarification, durable.Queued} {
+		t.Run(string(status), func(t *testing.T) {
+			store, _ := testDB(t)
+			submit(t, store, "ask_for_clarification", durable.ReadOnly)
+			run := getClaim(t, store)
+			env := &closingTool{fakeTool: fakeTool{name: "ask_for_clarification"}}
+			llm := &fakeModel{
+				generate: func(ctx context.Context, _ []*schema.Message) (*schema.Message, error) {
+					var err error
+					switch status {
+					case durable.WaitingClarification:
+						return toolReply("ask_for_clarification"), nil
+					case durable.Canceled:
+						err = store.Cancel(ctx, run.OwnerID, run.ID)
+					case durable.Queued:
+						err = store.Retry(
+							ctx,
+							run.Lease(),
+							json.RawMessage(`{}`),
+							"temporary error",
+							time.Minute,
+						)
+					case durable.Failed, durable.Blocked:
+						kind := durable.BoundaryFail
+						if status == durable.Blocked {
+							kind = durable.BoundaryBlock
+						}
+						err = store.CommitBoundary(ctx, run.Lease(), durable.Boundary{
+							Kind:  kind,
+							State: json.RawMessage(`{}`), Detail: "run did not complete",
+						})
+					}
+					if err != nil {
+						t.Errorf("persist state: %v", err)
+					}
+					return nil, durable.ErrLeaseLost
+				},
+			}
+			e := &engine.Engine{
+				Store: store,
+				Build: func(context.Context, *durable.Store, durable.Spec) (model.ToolCallingChatModel, map[string]engine.Binding, error) {
+					return llm, map[string]engine.Binding{
+						"ask_for_clarification": {Policy: durable.ReadOnly, Tool: env},
+					}, nil
+				},
+			}
+			if err := e.Execute(t.Context(), run); err != nil && !errors.Is(err, durable.ErrLeaseLost) {
+				t.Fatal(err)
+			}
+			current, err := store.Get(t.Context(), run.OwnerID, run.ID)
+			if err != nil || current.Status != status || env.closed != 1 ||
+				env.mode != sandboxAdapter.ReleaseDestroy {
+				t.Fatalf("run=%+v err=%v closes=%d mode=%q", current, err, env.closed, env.mode)
+			}
+		})
+	}
+}
+
+func TestWorkspaceDeferralFailsAtRunDeadline(t *testing.T) {
+	store, _ := testDB(t)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusServiceUnavailable)
+		_, _ = w.Write([]byte(`{"code":"NotReady","message":"previous workspace is still saving"}`))
+	}))
+	defer server.Close()
+	t.Setenv("WORKSPACE_TEST_TOKEN", "test")
+	_, submitted := submitChatFixture(t, store, "owner", "deadline", durable.AgentConfig{
+		Model:    durable.ModelSpec{Name: "test", BaseURL: "http://localhost:11434/v1"},
+		MaxTurns: 5,
+	}, "resume workspace", 2*time.Second, 4, func(spec *durable.Spec) {
+		spec.Toolsets = []string{"filesystem"}
+		spec.Filesystem = &durable.FilesystemBinding{
+			Provider: "Sandbox", URL: server.URL, TokenEnv: "WORKSPACE_TEST_TOKEN",
+			Workspace: "/workspace", PersistWorkspace: true,
+		}
+	})
+	parent := t.Context()
+	claimed, err := store.Claim(parent, "deadline-worker", 10*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithDeadline(parent, claimed.Deadline)
+	defer cancel()
+	e := &engine.Engine{
+		Store: store,
+		Build: func(ctx context.Context, store *durable.Store, spec durable.Spec) (model.ToolCallingChatModel, map[string]engine.Binding, error) {
+			llm, bindings, err := adapters.Build(ctx, store, spec)
+			var pending interface{ Deferrable() bool }
+			if !errors.As(err, &pending) || !pending.Deferrable() {
+				t.Fatalf("expected a workspace wait, got %v", err)
+			}
+			<-ctx.Done()
+			return llm, bindings, err
+		},
+	}
+	if err := e.Execute(ctx, claimed); err != nil {
+		t.Fatal(err)
+	}
+	current, err := store.Get(parent, submitted.OwnerID, submitted.ID)
+	if err != nil || current.Status != durable.Failed || current.Error != "execution deadline exceeded" ||
+		current.Attempt != 1 || current.WorkerID != "" {
+		t.Fatalf("expired run did not fail while retaining its attempt: %+v, %v", current, err)
+	}
+	events, err := store.Events(parent, submitted.OwnerID, submitted.ID, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(events) == 0 || events[len(events)-1].Kind != "RunFailed" {
+		t.Fatalf("expected terminal RunFailed event, got %+v", events)
+	}
+}
+
+func TestEngineBacksOffAndReacquiresSandbox(t *testing.T) {
+	store, _ := testDB(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	var attempts atomic.Int32
+	releases := make(chan sdk.ReleaseSandboxRequest, 1)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		view := sdk.SandboxView{
+			Sandbox: &sdk.Sandbox{
+				ID:           "session-sandbox",
+				Status:       sdk.SandboxStatusActive,
+				LeaseID:      "session-lease",
+				Generation:   2,
+				Reusable:     true,
+				RequiredSave: true,
+			},
+			Lease: &sdk.SandboxLease{
+				ID:            "session-lease",
+				Revision:      1,
+				Status:        "Active",
+				HardExpiresAt: time.Now().Add(time.Minute),
+			},
+		}
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/v1/sandboxes":
+			if attempts.Add(1) == 1 {
+				w.WriteHeader(http.StatusConflict)
+				_, _ = w.Write([]byte(`{"code":"SaveBlocked","message":"required save is incomplete"}`))
+				return
+			}
+			_ = json.NewEncoder(w).Encode(view)
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/sandboxes/session-sandbox":
+			_ = json.NewEncoder(w).Encode(view)
+		case r.Method == http.MethodPost && r.URL.Path == "/v1/sandboxes/session-sandbox/release":
+			var req sdk.ReleaseSandboxRequest
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+				t.Error(err)
+			}
+			releases <- req
+			view.Sandbox.Status = sdk.SandboxStatusIdle
+			_ = json.NewEncoder(w).Encode(view.Sandbox)
+		default:
+			t.Errorf("unexpected request: %s %s", r.Method, r.URL.Path)
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer server.Close()
+	t.Setenv("WORKSPACE_TEST_TOKEN", "test")
+	run := submit(t, store, "submit", durable.ReadOnly, func(spec *durable.Spec) {
+		spec.Toolsets = []string{"filesystem"}
+		spec.Filesystem = &durable.FilesystemBinding{
+			Provider: "Sandbox", URL: server.URL, TokenEnv: "WORKSPACE_TEST_TOKEN",
+			Workspace: "/workspace", IdleTTLSeconds: 30, PersistWorkspace: true,
+		}
+	})
+	e := &engine.Engine{
+		Store: store,
+		Build: func(ctx context.Context, store *durable.Store, spec durable.Spec) (model.ToolCallingChatModel, map[string]engine.Binding, error) {
+			_, bindings, err := adapters.Build(ctx, store, spec)
+			return &fakeModel{generate: func(context.Context, []*schema.Message) (*schema.Message, error) {
+				return schema.AssistantMessage("done", nil), nil
+			}}, bindings, err
+		},
+	}
+	if err := e.Execute(ctx, getClaim(t, store)); err != nil {
+		t.Fatal(err)
+	}
+	queued, err := store.Get(ctx, run.OwnerID, run.ID)
+	if err != nil || queued.Status != durable.Queued || len(releases) != 0 {
+		t.Fatalf("run after temporary acquire failure = %+v, err=%v", queued, err)
+	}
+	events, err := store.Events(ctx, run.OwnerID, run.ID, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	foundDefer := false
+	for _, event := range events {
+		foundDefer = foundDefer || event.Kind == "RunDeferred"
+	}
+	if !foundDefer {
+		t.Fatal("missing RunDeferred event")
+	}
+	if _, err := store.Claim(ctx, "retry-worker", time.Minute); !errors.Is(err, durable.ErrNoWork) {
+		t.Fatalf("acquire retry was available before backoff: %v", err)
+	}
+	ticker := time.NewTicker(20 * time.Millisecond)
+	defer ticker.Stop()
+	var claimed *durable.Run
+	for {
+		claimed, err = store.Claim(ctx, "retry-worker", time.Minute)
+		if err == nil {
+			break
+		}
+		if !errors.Is(err, durable.ErrNoWork) {
+			t.Fatal(err)
+		}
+		select {
+		case <-ctx.Done():
+			t.Fatal(ctx.Err())
+		case <-ticker.C:
+		}
+	}
+	if err = e.Execute(ctx, claimed); err != nil {
+		t.Fatal(err)
+	}
+	current, err := store.Get(ctx, run.OwnerID, run.ID)
+	if err != nil || current.Status != durable.Completed || attempts.Load() != 2 || len(releases) != 1 {
+		t.Fatalf("run=%+v err=%v attempts=%d releases=%d", current, err, attempts.Load(), len(releases))
+	}
+	if req := <-releases; req.ForceDestroy || req.IdleTTLSeconds != 30 || req.LeaseID != "session-lease" ||
+		req.Generation != 2 || req.RunEpoch != claimed.Epoch || req.RunID != run.ID || req.WorkerID != "retry-worker" {
+		t.Fatalf("release after recovery = %+v", req)
 	}
 }
 
