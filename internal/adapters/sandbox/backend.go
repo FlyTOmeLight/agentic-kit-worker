@@ -34,11 +34,21 @@ const (
 // OutcomeUnknown means the operation may or may not have executed; the
 // durable receipt is the only source of truth. The engine must surface this
 // instead of retrying with a new key.
-type OutcomeUnknown struct{ OperationID string }
+type OutcomeUnknown struct {
+	OperationID string
+	Err         error
+}
 
 func (e *OutcomeUnknown) Error() string {
+	if e.OperationID == "" {
+		return "sandbox operation outcome unknown"
+	}
 	return "sandbox operation outcome unknown; query operation " + e.OperationID
 }
+
+func (e *OutcomeUnknown) Unwrap() error { return e.Err }
+
+func (*OutcomeUnknown) OutcomeUnknown() bool { return true }
 
 // InputError means the request was rejected before any mutation.
 type InputError struct{ Message string }
@@ -64,6 +74,7 @@ func operationID(ctx context.Context) string {
 
 // Config carries the trusted filesystem binding resolved for one run.
 type Config struct {
+	BrowserEnabled       bool
 	Endpoint             string
 	Token                string
 	Workspace            string
@@ -344,6 +355,7 @@ func (b *Backend) acquire(ctx context.Context, env *durable.RunEnvironment) erro
 	// The environment request key doubles as the sandbox request key, so a
 	// replayed acquire returns the same sandbox instead of leaking a new one.
 	view, err := b.client.Acquire(ctx, &sdk.AcquireSandboxRequest{
+		BrowserEnabled:       b.cfg.BrowserEnabled,
 		TenantID:             b.cfg.TenantID,
 		OwnerID:              b.cfg.OwnerID,
 		ProjectID:            b.cfg.ProjectID,
@@ -514,6 +526,9 @@ func (b *Backend) executeScript(ctx context.Context, kind, script string) (*sdk.
 		Script:     script,
 	})
 	if err != nil {
+		if op != nil && op.ID != "" {
+			return nil, &OutcomeUnknown{OperationID: op.ID, Err: err}
+		}
 		return nil, err
 	}
 	if op == nil {

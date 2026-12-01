@@ -68,6 +68,37 @@ func TestFrameworkConfig(t *testing.T) {
 	}
 }
 
+func TestBrowserConfiguration(t *testing.T) {
+	const base = `AppName = "worker-test"
+AppCode = 101
+RunMode = "test"
+[HTTPServer]
+Listen = "127.0.0.1:0"
+[DB]
+Driver = "PostgreSQL"
+DSN = "postgres://localhost/db"
+[Worker]
+Concurrency = 1
+Lease = "30s"
+Poll = "1s"
+`
+	for _, tc := range []struct {
+		name, browser string
+		enabled       bool
+	}{
+		{name: "omitted"},
+		{name: "disabled", browser: "[Browser]\nEnabled = false\n"},
+		{name: "enabled", browser: "[Browser]\nEnabled = true\n", enabled: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg, err := decodeConfig(t, writeConfig(t, base+tc.browser))
+			if err != nil || cfg.Browser.Enabled != tc.enabled {
+				t.Fatalf("Browser.Enabled=%t, want %t, error=%v", cfg.Browser.Enabled, tc.enabled, err)
+			}
+		})
+	}
+}
+
 func TestFrameworkSnapshot(t *testing.T) {
 	t.Setenv("TEST_WORKER_DSN", "postgres://localhost/first")
 	path := writeConfig(t, `AppName = "worker-test"

@@ -29,10 +29,16 @@ Worker 在 `boundaryModel` 中用 API 的 `context-v4` 统一构建每次模型�
 2. `boundaries.go` 的模型 middleware 记录模型调用，给工具调用分配稳定编号。每批工具执行前通过 Eino 原生工具中断创建 checkpoint。
 3. `checkpoint.go` 实现 Eino `CheckPointStore`。Eino 负责 checkpoint 的编解码；平台在同一事务保存 checkpoint 与模型决策，再由 `Runner.Resume` 继续执行工具。
 4. 工具 middleware 先记录 Started 意图，再调用实际工具。工具结果、公开消息和当前 checkpoint 引用一起提交。崩溃后 Eino 从 checkpoint 恢复，middleware 向 Eino 返回已经保存的工具结果，不重复调用外部工具。
-5. 只读工具允许重试；幂等工具使用固定操作编号；结果不明确的 Unsafe 工具进入 NeedsReview。澄清工具进入 WaitingClarification。两者都保存 Eino checkpoint，人工结果提交后重新排队并恢复。
+5. 普通只读工具错误允许重试。幂等工具使用固定操作编号。Unsafe 工具的非自纠错误和所有 Sandbox `OutcomeUnknown` 都进入 NeedsReview。澄清工具进入 WaitingClarification。两者都保存 Eino checkpoint，人工结果提交后重新排队并恢复。
 6. 同轮工具按模型返回顺序执行。前一个工具等待确认或失败时，后面的工具不产生副作用。
 
 `engine.Build` 继续接收 Eino `ToolCallingChatModel` 与 `InvokableTool`；远端静态工具使用通用 HTTP POST（`kind` 仅接受 `HTTP` 或空值），另支持标准 Streamable HTTP MCP 服务（按 `mcp__<server>__<tool>` 暴露、配置驱动策略与会话自动清理）以及多模态首问公网 `https://` 媒体映射与工作区文件产物自动追踪。模型调用默认开启带 `include_usage` 的流式采集，将逐 token 思考与正文增量推送到可选 Redis 瞬态流（支持 `model.stream=false` 与首帧前 `stream_options` 400 自动回退，以及分离的首帧超时与分片间空闲超时）。静态工具与运行时装配工具总数统一限制不超过 128 个。
+
+### 受限浏览器
+
+Worker 按 Run 快照的 `toolsets` 挂载工具。`filesystem` 提供工作区文件和 Shell 工具，`browser` 提供 9 个受限浏览器工具并要求 `Sandbox` 绑定。`browser` 可单独使用。两者同时配置时共用一个沙箱租约。静态子 Agent 使用自己的冻结工具集和浏览器策略，`selfDelegate` 继承父 Run 的冻结配置。
+
+浏览器导航先按冻结策略校验 URL。Sandbox Center 返回未知结果及操作编号后，Worker 查询一次同租约的原操作回执。直返和恢复的回执均校验操作身份及终态，无法确认时暂停等待人工复核。失败回执只有同时显式标记 `sideEffect: false` 和 `correctable: true` 才会反馈给模型自纠。副作用未知或已发生时暂停等待人工复核。`browser_screenshot` 从 Guard 回执登记工作区 `.browser-screenshots/` 内的 PNG。步骤结果、Tool 消息中的文件元数据和 Run 状态在同一事务提交，接管重放直接读取已提交的结果。
 
 ### 升级边界
 
@@ -67,10 +73,20 @@ go run ./cmd/worker -log-config conf/server/logger.toml
 | Worker.Poll | WORKER_POLL | 1s，必须大于 0 |
 | Worker.StreamFirstChunkTimeout | WORKER_STREAM_FIRST_CHUNK_TIMEOUT | 5m，流式首帧到达超时（同步驱动模型 HTTP `ResponseHeaderTimeout`，下限 2m） |
 | Worker.StreamIdleTimeout | WORKER_STREAM_IDLE_TIMEOUT | 2m，首帧到达后的分片间空闲超时 |
+| Browser.Enabled | — | false，浏览器工具、Goal 浏览器续轮与 SubAgent 浏览器派发的开关 |
 | Credentials.AllowedEnvPrefixes / AllowedEnvVars | — | 凭据白名单，限制 Agent 的 `apiKeyEnv`/HTTP 与 MCP `tokenEnv` 可读环境变量；平台保留变量（含 `AGENTIC_API_TOKEN`、`SANDBOX_CENTER_TOKEN`）、`ControlPlane.TokenEnv`、`Evaluator.TokenEnv` 与当前 Run 绑定的 `Filesystem.TokenEnv` 始终禁读。**多租户生产环境必须配置** |
 | ControlPlane.BaseURL / ControlPlane.TokenEnv | AGENTIC_API_URL / AGENTIC_API_TOKEN_ENV | 可选，配置后启用 `load_skill` 经 API 按需读取冻结 Skill 文件，空则不连接 API |
 | Compaction.MaxInputBytes | COMPACTION_MAX_INPUT_BYTES | 65536，未配置模型窗口时用于提前触发字节压缩，0 表示沿用快照的字节阈值 |
 | Evaluator.BaseURL / Evaluator.TokenEnv | SANDBOX_CENTER_URL / SANDBOX_CENTER_TOKEN_ENV | 可选，配置后启用沙箱 Goal 验收，空则保持 fail-closed |
+
+省略 `[Browser]` 或设置 `Enabled = false` 时，浏览器能力关闭。部署浏览器能力时，在 API 和每个消费同一队列的 Worker 配置中使用以下设置。
+
+```toml
+[Browser]
+Enabled = true
+```
+
+开关关闭时，Worker 拒绝装配要求浏览器工具的 Run，阻止浏览器 Goal 续轮和浏览器 SubAgent 派发。
 
 ### 模型计价
 
@@ -105,7 +121,18 @@ Eino 接入回归覆盖工具调用前已有原生 checkpoint、结果不明时�
 
 人工检查后可调用 API 的 `POST /v1/runs/{id}/unblock`，提交当前阻断 epoch 和非空 reason，接受未知消费并授权重新派发。`TestUnblockResumesWithoutRepeatingCompletedTools` 覆盖主模型和摘要的人工恢复：保留 checkpoint 与已完成工具，不把未知 usage 补成 0。模型和工具服务是受控 HTTP 测试服务，不调用付费模型。
 
-`TestWorkerHealthAndShutdown` 验证真实 Worker 启动后 `/healthz` 返回 200，并在 SIGTERM 后成功退出。独立交付验证使用 `GOWORK=off`，避免测试依赖相邻 API 源码。
+`TestWorkerHealthAndShutdown` 验证真实 Worker 启动后 `/healthz` 返回 200，并在 SIGTERM 后成功退出。
+
+浏览器双仓联调使用本地 `go.work` 引用 Agentic Kit API 的 Wave 1 模块。浏览器集成测试使用真实 PostgreSQL 和 Sandbox Center HTTP 测试桩，进程接管测试在截图提交后强制终止 Worker。格式检查单独设 `GOWORK=off`，其余检查使用本地工作区。
+
+```bash
+GOWORK=off gorgeous ./...
+GOWORK=off gorgeous ./...
+go vet ./...
+TEST_DATABASE_URL='postgres://agentic:agentic_local@127.0.0.1:55432/agentic?sslmode=disable&connect_timeout=5' \
+  TEST_REDIS_URL='redis://127.0.0.1:56379/0' go test -race -count=1 ./...
+git diff --check
+```
 
 [故障语义](https://github.com/FlyTOmeLight/agentic-kit-api/blob/main/docs/design.md)
 

@@ -32,7 +32,7 @@ func Build(ctx context.Context, runtime *app.Runtime, cfg *config.Config) error 
 	if err != nil {
 		return err
 	}
-	executionEngine, err := newEngine(cfg, store)
+	executionEngine, err := newEngine(cfg, store.WithBrowserEnabled(cfg.Browser.Enabled))
 	if err != nil {
 		return err
 	}
@@ -116,6 +116,7 @@ func newEngine(cfg *config.Config, store *durable.Store) (*engine.Engine, error)
 	}
 	builder := adapters.NewBuilder(adapters.BuilderOptions{
 		Credentials:             credentials,
+		BrowserEnabled:          cfg.Browser.Enabled,
 		StreamFirstChunkTimeout: cfg.Worker.StreamFirstChunkTimeout,
 		StreamIdleTimeout:       cfg.Worker.StreamIdleTimeout,
 	})

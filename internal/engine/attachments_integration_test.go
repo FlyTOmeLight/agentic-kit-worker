@@ -575,10 +575,11 @@ func attachmentApplication(
 	config durable.AgentConfig,
 	agentID, query string,
 	fs *durable.FilesystemBinding,
+	subAgents ...durable.SubAgentSnapshot,
 ) *durable.Run {
 	t.Helper()
 	return acceptAttachmentRun(t, store, execution.SubmitCommand{
-		Kind: execution.SubmitApplication,
+		Kind: execution.SubmitApplication, SubAgents: subAgents,
 		ExecutionSpec: execution.ExecutionSpec{
 			Scope: &workspace.Scope{
 				TenantID: "tenant",

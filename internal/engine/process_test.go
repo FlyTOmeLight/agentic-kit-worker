@@ -415,7 +415,7 @@ func buildWorker(t *testing.T) string {
 	return binary
 }
 
-func writeWorkerConfig(t *testing.T, dsn, address string, redisConfig ...string) string {
+func writeWorkerConfig(t *testing.T, dsn, address string, extraConfig ...string) string {
 	t.Helper()
 	path := filepath.Join(t.TempDir(), "config.toml")
 	text := fmt.Sprintf(`AppName = "agentic-kit-worker"
@@ -438,8 +438,8 @@ Concurrency = 1
 Lease = "600ms"
 Poll = "20ms"
 `, address, dsn)
-	if len(redisConfig) > 0 {
-		text += redisConfig[0]
+	for _, block := range extraConfig {
+		text += block
 	}
 	if err := os.WriteFile(path, []byte(text), 0o600); err != nil {
 		t.Fatal(err)
@@ -453,9 +453,9 @@ type workerProcess struct {
 	err  error
 }
 
-func startWorker(t *testing.T, binary, dsn, address, logConfig string, redisConfig ...string) *workerProcess {
+func startWorker(t *testing.T, binary, dsn, address, logConfig string, extraConfig ...string) *workerProcess {
 	t.Helper()
-	args := []string{"-config", writeWorkerConfig(t, dsn, address, redisConfig...)}
+	args := []string{"-config", writeWorkerConfig(t, dsn, address, extraConfig...)}
 	if logConfig != "" {
 		args = append(args, "-log-config", logConfig)
 	}

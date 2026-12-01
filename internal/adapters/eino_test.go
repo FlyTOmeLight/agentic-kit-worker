@@ -189,3 +189,40 @@ func TestHTTPToolRetainsStructuredFailureReason(t *testing.T) {
 		})
 	}
 }
+
+func TestBuildRejectsInvalidToolsets(t *testing.T) {
+	builder := NewBuilder(BuilderOptions{BrowserEnabled: true})
+	for _, tc := range []struct {
+		name       string
+		toolsets   []string
+		filesystem *durable.FilesystemBinding
+		want       string
+	}{
+		{name: "unknown", toolsets: []string{"unknown"}, want: `unknown toolset "unknown"`},
+		{name: "duplicate filesystem", toolsets: []string{"filesystem", "filesystem"}, want: `duplicate toolset "filesystem"`},
+		{name: "duplicate browser", toolsets: []string{"browser", "browser"}, want: `duplicate toolset "browser"`},
+		{name: "browser without sandbox", toolsets: []string{"browser"}, want: "requires a Sandbox filesystem binding"},
+		{name: "browser with AIO", toolsets: []string{"browser"}, filesystem: &durable.FilesystemBinding{Provider: "AIO"}, want: "requires a Sandbox filesystem binding"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, _, err := builder.Build(
+				t.Context(),
+				nil,
+				durable.Spec{Toolsets: tc.toolsets, Filesystem: tc.filesystem},
+			)
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("build error=%v, want %q", err, tc.want)
+			}
+		})
+	}
+}
+
+func TestBuildRejectsBrowserToolsetByDefault(t *testing.T) {
+	_, _, err := Build(t.Context(), nil, durable.Spec{
+		Toolsets:   []string{durable.ToolsetBrowser},
+		Filesystem: &durable.FilesystemBinding{Provider: "Sandbox", Workspace: "/workspace"},
+	})
+	if err == nil || err.Error() != "browser toolset is disabled" {
+		t.Fatalf("build error=%v", err)
+	}
+}

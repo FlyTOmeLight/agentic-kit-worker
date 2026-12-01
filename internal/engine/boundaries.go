@@ -548,8 +548,16 @@ func (s *execution) wrapTool(next compose.InvokableToolEndpoint) compose.Invokab
 		}
 		ctx = context.WithValue(ctx, operationKey{}, s.run.ID+":"+input.CallID)
 		ctx = sandboxAdapter.WithOperationID(ctx, s.run.ID+":"+input.CallID)
+		var collector artifactCollector
+		ctx = context.WithValue(ctx, artifactCollectorKey{}, &collector)
 		output, err := next(ctx, input)
 		if err != nil {
+			var unknown interface{ OutcomeUnknown() bool }
+			var review interface{ ReviewRequired() bool }
+			if (errors.As(err, &unknown) && unknown.OutcomeUnknown()) ||
+				(errors.As(err, &review) && review.ReviewRequired()) {
+				return s.pause(ctx, input.CallID, durable.InteractionReview, err.Error())
+			}
 			if ctx.Err() != nil {
 				s.toolError = ctx.Err()
 				return nil, ctx.Err()
@@ -567,15 +575,24 @@ func (s *execution) wrapTool(next compose.InvokableToolEndpoint) compose.Invokab
 		}
 		// After a crash, BeginStep supplies this committed result to Eino without
 		// invoking the external tool again, even if the checkpoint precedes the batch.
+		var artifacts []durable.FileArtifact
+		if (len(collector.files) > 0 || binding.FileAction != "") && !toolHasError(output.Result) {
+			artifacts = collector.files
+			if binding.FileAction != "" {
+				artifacts = append(
+					artifacts,
+					fileArtifacts(s.run.Spec.Filesystem, binding.FileAction, input.Arguments)...)
+			}
+		}
+		if err = executionpkg.ValidateFileArtifacts(artifacts); err != nil {
+			s.toolError = err
+			return nil, err
+		}
 		previousFinal := s.state.Final
 		previousFiles := s.state.ArtifactFiles
 		s.recordReturnDirectly(input.CallID, output.Result)
-		var artifacts []durable.FileArtifact
-		if binding.FileAction != "" && !toolHasError(output.Result) {
-			artifacts = fileArtifacts(s.run.Spec.Filesystem, binding.FileAction, input.Arguments)
-			if len(artifacts) > 0 {
-				s.state.ArtifactFiles = indexArtifact(previousFiles, artifacts[0])
-			}
+		for _, artifact := range artifacts {
+			s.state.ArtifactFiles = indexArtifact(s.state.ArtifactFiles, artifact)
 		}
 		if err = s.store.FinishStepWithArtifacts(
 			ctx, s.run.Lease(), input.CallID, output.Result, artifacts, s.encode(),
@@ -625,7 +642,8 @@ func indexArtifact(
 ) []contextbuilder.FileIndexEntry {
 	files := make([]contextbuilder.FileIndexEntry, 1, min(len(previous)+1, contextbuilder.MaxFileIndexEntries))
 	files[0] = contextbuilder.FileIndexEntry{
-		URI: artifact.Path, Name: artifact.Name, Source: "workspace", Action: artifact.Action, Accessible: true,
+		URI: artifact.Path, Name: artifact.Name, MediaType: artifact.MediaType, SizeBytes: artifact.SizeBytes,
+		Source: "workspace", Action: artifact.Action, Accessible: true,
 	}
 	for _, file := range previous {
 		if len(files) == contextbuilder.MaxFileIndexEntries {

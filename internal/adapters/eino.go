@@ -13,6 +13,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/FlyTOmeLight/agentic-kit-api/pkg/browserpolicy"
 	"github.com/FlyTOmeLight/agentic-kit-api/pkg/durable"
 	"github.com/cloudwego/eino-ext/components/model/openai"
 	"github.com/cloudwego/eino/adk"
@@ -25,6 +26,7 @@ import (
 	"github.com/eino-contrib/jsonschema"
 
 	aioBackend "github.com/FlyTOmeLight/agentic-kit-worker/internal/adapters/aio"
+	"github.com/FlyTOmeLight/agentic-kit-worker/internal/adapters/browser"
 	sandboxBackend "github.com/FlyTOmeLight/agentic-kit-worker/internal/adapters/sandbox"
 	"github.com/FlyTOmeLight/agentic-kit-worker/internal/engine"
 )
@@ -33,12 +35,14 @@ const defaultFirstChunkTimeout = 5 * time.Minute
 
 type BuilderOptions struct {
 	Credentials             CredentialPolicy
+	BrowserEnabled          bool
 	StreamFirstChunkTimeout time.Duration
 	StreamIdleTimeout       time.Duration
 }
 
 type Builder struct {
 	credentials        CredentialPolicy
+	browserEnabled     bool
 	streamingClient    *http.Client
 	nonStreamingClient *http.Client
 }
@@ -59,6 +63,7 @@ func NewBuilder(opts BuilderOptions) *Builder {
 	syncTransport.ResponseHeaderTimeout = headerTimeout
 	return &Builder{
 		credentials:        opts.Credentials,
+		browserEnabled:     opts.BrowserEnabled,
 		streamingClient:    &http.Client{Transport: streamTransport},
 		nonStreamingClient: &http.Client{Transport: syncTransport, Timeout: max(15*time.Minute, headerTimeout)},
 	}
@@ -80,6 +85,35 @@ func (b *Builder) Build(
 	store *durable.Store,
 	spec durable.Spec,
 ) (llm model.ToolCallingChatModel, bindings map[string]engine.Binding, err error) {
+	var hasFilesystem, hasBrowser bool
+	for _, name := range spec.Toolsets {
+		switch name {
+		case durable.ToolsetFilesystem:
+			if hasFilesystem {
+				return nil, nil, fmt.Errorf("duplicate toolset %q", name)
+			}
+			hasFilesystem = true
+		case durable.ToolsetBrowser:
+			if hasBrowser {
+				return nil, nil, fmt.Errorf("duplicate toolset %q", name)
+			}
+			hasBrowser = true
+		default:
+			return nil, nil, fmt.Errorf("unknown toolset %q", name)
+		}
+	}
+	if hasBrowser && !b.browserEnabled {
+		return nil, nil, errors.New("browser toolset is disabled")
+	}
+	if hasBrowser && (spec.Filesystem == nil || spec.Filesystem.Provider != "Sandbox") {
+		return nil, nil, errors.New("browser toolset requires a Sandbox filesystem binding")
+	}
+	if hasBrowser && !browserpolicy.ValidWorkspace(spec.Filesystem.Workspace) {
+		return nil, nil, errors.New("browser toolset requires a workspace within /workspace")
+	}
+	if hasFilesystem && spec.Filesystem == nil {
+		return nil, nil, errors.New("bound filesystem is required")
+	}
 	var environment *sandboxBackend.Backend
 	var discovered []mcpDiscovery
 	defer func() {
@@ -134,14 +168,11 @@ func (b *Builder) Build(
 			EndRun: t.EndRun,
 		}
 	}
-	if len(spec.Toolsets) > 0 {
-		if spec.Filesystem == nil {
-			return nil, nil, errors.New("bound filesystem is required")
-		}
-		var backend interface {
-			filesystem.Backend
-			filesystem.Shell
-		}
+	var backend interface {
+		filesystem.Backend
+		filesystem.Shell
+	}
+	if hasFilesystem || hasBrowser {
 		switch spec.Filesystem.Provider {
 		case "AIO":
 			b, bErr := aioBackend.NewWithClient(
@@ -161,15 +192,16 @@ func (b *Builder) Build(
 			}
 			backend = b
 		case "Sandbox":
-			b, bErr := buildSandboxBackend(ctx, store, spec)
-			if bErr != nil {
-				return nil, nil, bErr
+			environment, err = buildSandboxBackend(ctx, store, spec, hasBrowser)
+			if err != nil {
+				return nil, nil, err
 			}
-			backend = b
+			backend = environment
 		default:
 			return nil, nil, fmt.Errorf("unsupported filesystem provider %q", spec.Filesystem.Provider)
 		}
-		environment, _ = backend.(*sandboxBackend.Backend)
+	}
+	if hasFilesystem {
 		middleware, err := fsTools.New(ctx, &fsTools.MiddlewareConfig{Backend: backend, Shell: backend})
 		if err != nil {
 			return nil, nil, err
@@ -196,11 +228,26 @@ func (b *Builder) Build(
 				binding.Policy = durable.Unsafe
 			}
 			invokable := base.(tool.InvokableTool)
-			if environment != nil && i == 0 {
+			if environment != nil && !hasBrowser && i == 0 {
 				invokable = &sandboxTool{InvokableTool: invokable, Backend: environment}
 			}
 			binding.Tool = invokable
 			bindings[info.Name] = binding
+		}
+	}
+	if hasBrowser {
+		browserBindings, err := browser.Bindings(environment, spec.Filesystem.Workspace, spec.Browser)
+		if err != nil {
+			return nil, nil, err
+		}
+		for name, binding := range browserBindings {
+			if _, exists := bindings[name]; exists {
+				return nil, nil, fmt.Errorf("duplicate browser tool: %s", name)
+			}
+			if name == durable.BrowserSnapshotToolName {
+				binding.Tool = &sandboxTool{InvokableTool: binding.Tool, Backend: environment}
+			}
+			bindings[name] = binding
 		}
 	}
 	if len(spec.MCPServers) > 0 {
@@ -219,24 +266,25 @@ func (b *Builder) Build(
 				bindings[name] = binding
 			}
 		}
-		count := len(bindings)
-		if _, exists := bindings[durable.ReadStepResultToolName]; !exists {
+	}
+	count := len(bindings)
+	rc, _ := engine.BuildRunContext(ctx)
+	if (len(spec.SubAgents) > 0 || spec.SelfDelegate) && rc.ParentRunID == "" {
+		if _, exists := bindings[durable.DelegateSubAgentToolName]; !exists {
 			count++
 		}
-		rc, _ := engine.BuildRunContext(ctx)
-		if (len(spec.SubAgents) > 0 || spec.SelfDelegate) && rc.ParentRunID == "" {
-			if _, exists := bindings[durable.DelegateSubAgentToolName]; !exists {
-				count++
-			}
+	}
+	if len(spec.Skills) > 0 {
+		if _, exists := bindings[durable.LoadSkillToolName]; !exists {
+			count++
 		}
-		if len(spec.Skills) > 0 {
-			if _, exists := bindings[durable.LoadSkillToolName]; !exists {
-				count++
-			}
-		}
-		if count > 128 {
-			return nil, nil, fmt.Errorf("tool count %d exceeds limit of 128", count)
-		}
+	}
+	if _, exists := bindings[durable.ReadStepResultToolName]; !exists &&
+		(count > 0 || len(spec.MCPServers) > 0) {
+		count++
+	}
+	if count > 128 {
+		return nil, nil, fmt.Errorf("tool count %d exceeds limit of 128", count)
 	}
 	for name, binding := range bindings {
 		if binding.Validate != nil {
@@ -451,6 +499,7 @@ func buildSandboxBackend(
 	ctx context.Context,
 	store *durable.Store,
 	spec durable.Spec,
+	browserEnabled bool,
 ) (*sandboxBackend.Backend, error) {
 	rc, ok := engine.BuildRunContext(ctx)
 	if !ok {
@@ -459,7 +508,9 @@ func buildSandboxBackend(
 	if spec.Filesystem == nil {
 		return nil, errors.New("sandbox filesystem binding is required")
 	}
-	backend, err := sandboxBackend.New(ctx, store, sandboxEnvironmentConfig(spec, rc))
+	cfg := sandboxEnvironmentConfig(spec, rc)
+	cfg.BrowserEnabled = browserEnabled
+	backend, err := sandboxBackend.New(ctx, store, cfg)
 	if err != nil {
 		return nil, err
 	}

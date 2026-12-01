@@ -18,6 +18,7 @@ type Config struct {
 	DB           db.Config
 	Redis        frameworkredis.Config
 	Worker       WorkerConfig
+	Browser      BrowserConfig
 	Credentials  CredentialsConfig
 	ControlPlane ControlPlaneConfig
 	Evaluator    EvaluatorConfig
@@ -44,6 +45,10 @@ func (c PricingConfig) Validate() error {
 
 type CompactionConfig struct {
 	MaxInputBytes int
+}
+
+type BrowserConfig struct {
+	Enabled bool
 }
 
 type WorkerConfig struct {
