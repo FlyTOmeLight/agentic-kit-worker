@@ -8,9 +8,14 @@ import (
 	"time"
 
 	"github.com/FlyTOmeLight/agentic-kit-api/pkg/durable"
+	"github.com/FlyTOmeLight/agentic-kit-api/pkg/telemetry"
 	sdk "github.com/FlyTOmeLight/agentic-kit-api/sdk/go/agenticv1"
 	"github.com/FlyTOmeLight/server-go/app"
+	"github.com/FlyTOmeLight/server-go/conf"
 	"github.com/FlyTOmeLight/server-go/db"
+	"github.com/FlyTOmeLight/server-go/httpintegration"
+	_ "github.com/FlyTOmeLight/server-go/metrics"
+	core "github.com/FlyTOmeLight/server-go/pkg"
 	"github.com/gin-gonic/gin"
 
 	"github.com/FlyTOmeLight/agentic-kit-worker/internal/adapters"
@@ -19,8 +24,19 @@ import (
 	"github.com/FlyTOmeLight/agentic-kit-worker/internal/engine"
 )
 
+// SetupHTTP installs diagnostics on the main listener when no admin listener is configured.
+func SetupHTTP(engine *core.Engine, cfg *conf.Config) error {
+	if cfg.HTTPServer.AdminListen == "" {
+		httpintegration.InstallDiagnostics(engine, cfg.HTTPServer)
+	}
+	return nil
+}
+
 func Build(ctx context.Context, runtime *app.Runtime, cfg *config.Config) error {
 	if err := cfg.Validate(); err != nil {
+		return err
+	}
+	if err := runtime.Initialize(ctx, telemetry.NewModule(cfg.Telemetry, "agentic-kit-worker")); err != nil {
 		return err
 	}
 	gin.SetMode(cfg.RunMode)
@@ -51,7 +67,13 @@ func Build(ctx context.Context, runtime *app.Runtime, cfg *config.Config) error 
 		Lease:       cfg.Worker.Lease,
 		Poll:        cfg.Worker.Poll,
 	}
-	var closers []func() error
+	if err := worker.Validate(); err != nil {
+		return err
+	}
+	svc := New(worker)
+	if err := runtime.AddService(svc); err != nil {
+		return err
+	}
 	if cfg.ControlPlane.BaseURL != "" {
 		token := os.Getenv(cfg.ControlPlane.TokenEnv)
 		if token == "" {
@@ -66,7 +88,7 @@ func Build(ctx context.Context, runtime *app.Runtime, cfg *config.Config) error 
 			return clientErr
 		}
 		executionEngine.SkillReader = engine.HTTPSkillReader{Client: cpClient.Executions}
-		closers = append(closers, cpClient.Close)
+		svc.closers = append(svc.closers, cpClient.Close)
 	}
 	if cfg.Evaluator.BaseURL != "" {
 		token := os.Getenv(cfg.Evaluator.TokenEnv)
@@ -81,7 +103,7 @@ func Build(ctx context.Context, runtime *app.Runtime, cfg *config.Config) error 
 		if clientErr != nil {
 			return clientErr
 		}
-		closers = append(closers, client.Close)
+		svc.closers = append(svc.closers, client.Close)
 		worker.Evaluator = engine.SandboxEvaluator{
 			Runner: engine.HTTPSandboxRunner{Client: client.Sandboxes},
 			Store:  store,
@@ -90,12 +112,7 @@ func Build(ctx context.Context, runtime *app.Runtime, cfg *config.Config) error 
 			return sandboxAdapter.ResumeEvaluation(ctx, store, client.Sandboxes, run)
 		}
 	}
-	if err := worker.Validate(); err != nil {
-		return err
-	}
-	svc := New(worker)
-	svc.closers = closers
-	return runtime.AddService(svc)
+	return nil
 }
 
 func newEngine(cfg *config.Config, store *durable.Store) (*engine.Engine, error) {
@@ -126,6 +143,7 @@ func newEngine(cfg *config.Config, store *durable.Store) (*engine.Engine, error)
 	})
 	return &engine.Engine{
 		Store:                   store,
+		Metrics:                 engine.DefaultMetrics(),
 		Build:                   builder.Build,
 		Summarizer:              adapters.Summarizer{Credentials: credentials},
 		ModelRetry:              modelRetry,

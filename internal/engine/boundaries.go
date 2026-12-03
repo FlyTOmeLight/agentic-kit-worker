@@ -23,6 +23,9 @@ import (
 	"github.com/cloudwego/eino/components/tool"
 	"github.com/cloudwego/eino/compose"
 	"github.com/cloudwego/eino/schema"
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 
 	sandboxAdapter "github.com/FlyTOmeLight/agentic-kit-worker/internal/adapters/sandbox"
 )
@@ -196,7 +199,7 @@ func (m *boundaryModel) collectStream(
 
 func (m *boundaryModel) call(
 	ctx context.Context, input []*schema.Message, opts ...model.Option,
-) (*schema.Message, error) {
+) (_ *schema.Message, retErr error) {
 	s := m.execution
 	if err := s.checkPricing(ctx); err != nil {
 		return nil, err
@@ -207,6 +210,10 @@ func (m *boundaryModel) call(
 	if s.state.PendingModel != nil {
 		return m.applyResponse(ctx, s.state.PendingModel)
 	}
+	var span trace.Span
+	var callParent context.Context
+	var retryCount int
+	var tokens int64
 	var previous *durable.ContextInfo
 	var targetTokens, targetBytes int64
 	for attempt := 0; ; attempt++ {
@@ -214,10 +221,30 @@ func (m *boundaryModel) call(
 		if err != nil {
 			return nil, err
 		}
+		if span == nil {
+			callParent, span = otel.Tracer(tracerName).Start(ctx, "worker.model.call",
+				trace.WithSpanKind(trace.SpanKindClient),
+				trace.WithAttributes(
+					attribute.Int("turn", s.state.Turn),
+					attribute.String("model.name", s.run.Spec.Model.Name),
+					attribute.Bool("streaming", m.useStreaming()),
+				),
+			)
+			defer func() {
+				span.SetAttributes(
+					attribute.Int("retry.count", retryCount),
+					attribute.Int64("usage.tokens", tokens),
+				)
+				recordSpanError(span, retErr)
+				span.End()
+			}()
+		} else {
+			retryCount++ // A new model request after context overflow.
+		}
 		var callErr error
 		for transientRetry := 0; ; transientRetry++ {
 			streaming := m.useStreaming()
-			callCtx, observed := observeModelAttempt(ctx)
+			callCtx, observed := observeModelAttempt(callParent)
 			var msg *schema.Message
 			var streamEstablished bool
 			if streaming {
@@ -229,7 +256,8 @@ func (m *boundaryModel) call(
 				observed.allowsHTTPRejection(http.StatusBadRequest) &&
 				isStreamOptionsUnsupportedError(callErr) {
 				s.state.StreamFallback = true
-				callCtx, observed = observeModelAttempt(ctx)
+				retryCount++
+				callCtx, observed = observeModelAttempt(callParent)
 				msg, callErr = m.generateOnce(callCtx, prepared, opts...)
 			}
 			generated, hasUsage := hasModelOutput(msg), hasModelUsage(msg)
@@ -242,6 +270,9 @@ func (m *boundaryModel) call(
 				streamEstablished,
 				observed,
 			)
+			if hasUsage {
+				tokens = reportedTokens(msg.ResponseMeta.Usage)
+			}
 			if reason != ZeroConsumptionNone {
 				if err := s.retryModel(
 					ctx,
@@ -252,6 +283,7 @@ func (m *boundaryModel) call(
 				); err != nil {
 					return nil, err
 				}
+				retryCount++
 				continue
 			}
 			if !generated && !hasUsage && !streamEstablished &&
@@ -264,7 +296,7 @@ func (m *boundaryModel) call(
 			if callErr != nil && !components.IsCallbacksEnabled(m.BaseChatModel) {
 				msg = nil
 			}
-			return m.complete(ctx, msg, callErr)
+			return m.complete(callParent, msg, callErr)
 		}
 		marker := s.state.InflightModel
 		s.state.InflightModel = nil
@@ -311,6 +343,13 @@ func (m *boundaryModel) call(
 
 func hasModelOutput(msg *schema.Message) bool {
 	return msg != nil && (msg.Content != "" || msg.ReasoningContent != "" || len(msg.ToolCalls) > 0)
+}
+
+func reportedTokens(usage *schema.TokenUsage) int64 {
+	if usage.TotalTokens != 0 {
+		return int64(usage.TotalTokens)
+	}
+	return int64(usage.PromptTokens) + int64(usage.CompletionTokens)
 }
 
 func hasModelUsage(msg *schema.Message) bool {
@@ -375,10 +414,7 @@ func (m *boundaryModel) complete(ctx context.Context, msg *schema.Message, callE
 		return nil, errors.Join(ErrModelUsageUnavailable, callErr)
 	}
 	usage := msg.ResponseMeta.Usage
-	tokens := int64(usage.TotalTokens)
-	if tokens == 0 {
-		tokens = int64(usage.PromptTokens) + int64(usage.CompletionTokens)
-	}
+	tokens := reportedTokens(usage)
 	cost, costErr := s.usageCost(usage)
 	previousState := s.state
 	if costErr != nil {
@@ -546,6 +582,8 @@ func (s *execution) wrapTool(next compose.InvokableToolEndpoint) compose.Invokab
 				"tool outcome unknown: "+input.Name,
 			)
 		case durable.StepReplay:
+			_, span := startToolSpan(ctx, input, intent.Policy, true)
+			span.End()
 			s.recordReturnDirectly(input.CallID, decision.Result)
 			return &compose.ToolOutput{Result: decision.Result}, nil
 		case durable.StepExternalWait:
@@ -587,7 +625,17 @@ func (s *execution) wrapTool(next compose.InvokableToolEndpoint) compose.Invokab
 		ctx = sandboxAdapter.WithOperationID(ctx, s.run.ID+":"+input.CallID)
 		var collector artifactCollector
 		ctx = context.WithValue(ctx, artifactCollectorKey{}, &collector)
-		output, err := next(ctx, input)
+		output, err := func() (*compose.ToolOutput, error) {
+			if binding.Tool == nil {
+				// The unknown-tool handler returns synthetic feedback.
+				return next(ctx, input)
+			}
+			toolCtx, span := startToolSpan(ctx, input, intent.Policy, false)
+			defer span.End()
+			result, err := next(toolCtx, input)
+			recordSpanError(span, err)
+			return result, err
+		}()
 		if err != nil {
 			var unknown interface{ OutcomeUnknown() bool }
 			var review interface{ ReviewRequired() bool }
@@ -641,6 +689,20 @@ func (s *execution) wrapTool(next compose.InvokableToolEndpoint) compose.Invokab
 		}
 		return output, nil
 	}
+}
+
+func startToolSpan(
+	ctx context.Context,
+	input *compose.ToolInput,
+	policy durable.Policy,
+	replayed bool,
+) (context.Context, trace.Span) {
+	return otel.Tracer(tracerName).Start(ctx, "worker.tool.call", trace.WithAttributes(
+		attribute.String("tool.name", input.Name),
+		attribute.String("step.id", input.CallID),
+		attribute.String("tool.policy", string(policy)),
+		attribute.Bool("step.replayed", replayed),
+	))
 }
 
 func fileArtifacts(

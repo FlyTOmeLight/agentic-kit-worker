@@ -13,6 +13,9 @@ import (
 	"github.com/FlyTOmeLight/agentic-kit-api/pkg/contextbuilder"
 	"github.com/FlyTOmeLight/agentic-kit-api/pkg/durable"
 	"github.com/cloudwego/eino/schema"
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 )
 
 const summaryFailureLimit = 3
@@ -408,7 +411,7 @@ func (s *execution) summarizeChunk(
 	request SummaryInput,
 	overflowAttempt int,
 	nextProgress SummaryProgress,
-) (string, bool, error) {
+) (_ string, _ bool, resultErr error) {
 	if err := s.checkPricing(ctx); err != nil {
 		return "", false, err
 	}
@@ -423,6 +426,16 @@ func (s *execution) summarizeChunk(
 		s.state.InflightModel = nil
 		return "", false, err
 	}
+	ctx, span := otel.Tracer(tracerName).Start(ctx, "worker.summary.call",
+		trace.WithSpanKind(trace.SpanKindClient),
+		trace.WithAttributes(attribute.Int64("summary.call", s.state.SummaryCalls)),
+	)
+	var retryCount int
+	defer func() {
+		span.SetAttributes(attribute.Int("retry.count", retryCount))
+		recordSpanError(span, resultErr)
+		span.End()
+	}()
 	var usageErr error
 	request.RecordUsage = func(usageCtx context.Context, usage *schema.TokenUsage, tokens int64, validatedSummary string) error {
 		if usage == nil || s.state.InflightModel == nil {
@@ -462,6 +475,7 @@ func (s *execution) summarizeChunk(
 	var err error
 	var observed *modelAttempt
 	for transientRetry := 0; ; transientRetry++ {
+		retryCount = transientRetry
 		usageErr = nil
 		summaryCtx, cancel := context.WithTimeout(ctx, 2*time.Minute)
 		var callCtx context.Context

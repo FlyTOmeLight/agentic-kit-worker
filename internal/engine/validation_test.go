@@ -15,6 +15,7 @@ import (
 
 func TestInvalidArgumentsReturnToModelWithoutMutation(t *testing.T) {
 	s, _ := testDB(t)
+	recorder := recordWorkerSpans(t)
 	ctx := context.Background()
 	r := submit(t, s, "edit_file", durable.Unsafe)
 	validate, err := engine.CompileArguments(
@@ -29,6 +30,7 @@ func TestInvalidArgumentsReturnToModelWithoutMutation(t *testing.T) {
 		t.Fatal(err)
 	}
 	modelCalls, mutations := 0, 0
+	var executedStep string
 	e := engine.Engine{
 		Store: s,
 		Build: func(context.Context, *durable.Store, durable.Spec) (model.ToolCallingChatModel, map[string]engine.Binding, error) {
@@ -57,8 +59,15 @@ func TestInvalidArgumentsReturnToModelWithoutMutation(t *testing.T) {
 					Policy:   durable.Unsafe,
 					Validate: validate,
 					Tool: &fakeTool{
-						name:   "edit_file",
-						invoke: func(context.Context, string) (string, error) { mutations++; return "edited", nil },
+						name: "edit_file",
+						invoke: func(ctx context.Context, _ string) (string, error) {
+							mutations++
+							executedStep = strings.TrimPrefix(
+								engine.OperationID(ctx),
+								r.ID+":",
+							)
+							return "edited", nil
+						},
 					},
 				},
 			}, nil
@@ -74,5 +83,20 @@ func TestInvalidArgumentsReturnToModelWithoutMutation(t *testing.T) {
 	got, err := s.Get(ctx, "owner", r.ID)
 	if err != nil || got.Status != durable.Completed || modelCalls != 3 || mutations != 1 {
 		t.Fatalf("status=%s model=%d mutations=%d err=%v", got.Status, modelCalls, mutations, err)
+	}
+	toolSpans := 0
+	for _, span := range recorder.Ended() {
+		if span.Name() != "worker.tool.call" {
+			continue
+		}
+		toolSpans++
+		if spanAttr(span, "tool.name").AsString() != "edit_file" ||
+			executedStep == "" || spanAttr(span, "step.id").AsString() != executedStep ||
+			spanAttr(span, "step.replayed").AsBool() {
+			t.Fatalf("expected a span for the valid edit only, got %v", span.Attributes())
+		}
+	}
+	if toolSpans != 1 {
+		t.Fatalf("exported %d tool spans for one valid invocation", toolSpans)
 	}
 }

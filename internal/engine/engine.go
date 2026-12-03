@@ -18,6 +18,7 @@ import (
 	"github.com/cloudwego/eino/components/tool"
 	"github.com/cloudwego/eino/compose"
 	"github.com/cloudwego/eino/schema"
+	"go.opentelemetry.io/otel/trace"
 
 	sandboxAdapter "github.com/FlyTOmeLight/agentic-kit-worker/internal/adapters/sandbox"
 )
@@ -66,6 +67,7 @@ func BuildRunContext(ctx context.Context) (RunContext, bool) {
 
 type Engine struct {
 	Store                   *durable.Store
+	Metrics                 *Metrics
 	Build                   Build
 	Summarizer              Summarizer
 	ModelRetry              ModelRetryPolicy
@@ -104,13 +106,30 @@ func OperationID(ctx context.Context) string {
 }
 
 func (e *Engine) Execute(ctx context.Context, run *durable.Run) error {
-	return e.execute(ctx, run, nil)
+	_, err := e.execute(ctx, run, nil, e.Metrics)
+	return err
 }
 
 func (e *Engine) execute(
 	ctx context.Context,
 	run *durable.Run,
 	beforeRelease func(*durable.Run) (sandboxAdapter.ReleaseMode, *durable.Run),
+	metrics *Metrics,
+) (string, error) {
+	if metrics == nil {
+		metrics = DefaultMetrics()
+	}
+	observation := &executionObservation{metrics: metrics, outcome: outcomeInterrupted}
+	ctx = context.WithValue(ctx, executionObservationKey{}, observation)
+	err := e.executeEpoch(ctx, run, beforeRelease, observation)
+	return observation.outcome, err
+}
+
+func (e *Engine) executeEpoch(
+	ctx context.Context,
+	run *durable.Run,
+	beforeRelease func(*durable.Run) (sandboxAdapter.ReleaseMode, *durable.Run),
+	observation *executionObservation,
 ) error {
 	var bindings map[string]Binding
 	defer func() {
@@ -168,55 +187,70 @@ func (e *Engine) execute(
 		modelRetry:              e.ModelRetry,
 		newDeltaPublisher:       e.NewDeltaPublisher,
 	}
+	fail := func(cause error) error {
+		if ctx.Err() == nil {
+			recordSpanError(trace.SpanFromContext(ctx), cause)
+		}
+		return observation.committed(outcomeFailed, s.fail(ctx, cause))
+	}
+	block := func(detail string) error {
+		recordSpanError(trace.SpanFromContext(ctx), errors.New(detail))
+		return observation.committed(outcomeBlocked, s.block(ctx, detail))
+	}
 	snapshot, err := decodeSnapshot(run)
 	if err != nil {
-		return s.fail(ctx, err)
+		return fail(err)
 	}
 	s.snapshot = snapshot
 	if err := json.Unmarshal(run.State, &s.state); err != nil {
 		return err
 	}
 	if s.state.Version != 0 && s.state.Version != 3 {
-		return e.Store.CommitBoundary(ctx, run.Lease(), durable.Boundary{
+		return observation.committed(outcomeFailed, e.Store.CommitBoundary(ctx, run.Lease(), durable.Boundary{
 			Kind:   durable.BoundaryFail,
 			State:  run.State,
 			Detail: "unsupported execution state; drain legacy runs before upgrading the worker",
-		})
+		}))
 	}
 	s.state.Version = 3
 	if s.state.InflightModel != nil {
 		marker := s.state.InflightModel
-		return s.block(ctx, fmt.Sprintf(
+		return block(fmt.Sprintf(
 			"model dispatch #%d (%s) has unknown consumption; automatic replay is disabled",
 			marker.Sequence, marker.Kind,
 		))
 	}
 	if err := s.checkPricing(ctx); err != nil {
-		return s.fail(ctx, err)
+		return fail(err)
 	}
 	llm, bindings, err := e.Build(ctx, e.Store, run.Spec)
 	if err != nil {
 		var deferrable interface{ Deferrable() bool }
 		if errors.As(err, &deferrable) && deferrable.Deferrable() {
 			deferCtx := ctx
-			if errors.Is(ctx.Err(), context.DeadlineExceeded) && !time.Now().Before(run.Deadline) {
+			deadline, hasDeadline := ctx.Deadline()
+			if errors.Is(ctx.Err(), context.DeadlineExceeded) && hasDeadline &&
+				!deadline.Before(run.Deadline) {
 				var cancel context.CancelFunc
 				deferCtx, cancel = context.WithTimeout(context.WithoutCancel(ctx), goalCommitTimeout)
 				defer cancel()
 			}
-			return e.Store.Defer(deferCtx, run.Lease(), s.encode(), err.Error(), time.Second)
-		}
-		var retryable interface{ Retryable() bool }
-		if errors.As(err, &retryable) && retryable.Retryable() {
-			return e.Store.Retry(
-				ctx,
+			if err := e.Store.Defer(
+				deferCtx,
 				run.Lease(),
 				s.encode(),
 				err.Error(),
-				time.Second*time.Duration(run.Attempt),
-			)
+				time.Second,
+			); err != nil {
+				return err
+			}
+			return observation.committed(e.deferredOutcome(ctx, run), nil)
 		}
-		return s.fail(ctx, err)
+		var retryable interface{ Retryable() bool }
+		if errors.As(err, &retryable) && retryable.Retryable() {
+			return s.commitRetry(ctx, observation, err, time.Second*time.Duration(run.Attempt))
+		}
+		return fail(err)
 	}
 	s.model = llm
 	var tools []tool.BaseTool
@@ -224,7 +258,7 @@ func (e *Engine) execute(
 	for _, spec := range run.Spec.Tools {
 		binding, ok := bindings[spec.Name]
 		if !ok || binding.Policy != spec.Policy {
-			return s.fail(ctx, fmt.Errorf("tool binding mismatch: %s", spec.Name))
+			return fail(fmt.Errorf("tool binding mismatch: %s", spec.Name))
 		}
 		binding.ReturnDirectly = spec.ReturnDirectly
 		bindings[spec.Name] = binding
@@ -255,11 +289,11 @@ func (e *Engine) execute(
 	}
 	if len(run.Spec.Skills) > 0 {
 		if _, exists := bindings[loadSkillToolName]; exists {
-			return s.fail(ctx, fmt.Errorf("duplicate reserved tool: %s", loadSkillToolName))
+			return fail(fmt.Errorf("duplicate reserved tool: %s", loadSkillToolName))
 		}
 		binding, err := loadSkillBinding(s)
 		if err != nil {
-			return s.fail(ctx, err)
+			return fail(err)
 		}
 		bindings[loadSkillToolName] = binding
 		tools = append(tools, binding.Tool)
@@ -268,7 +302,7 @@ func (e *Engine) execute(
 	if _, exists := bindings[durable.DelegateSubAgentToolName]; !exists && canDelegate(run) {
 		binding, err := delegateSubAgentBinding(s)
 		if err != nil {
-			return s.fail(ctx, err)
+			return fail(err)
 		}
 		bindings[durable.DelegateSubAgentToolName] = binding
 		tools = append(tools, binding.Tool)
@@ -278,13 +312,13 @@ func (e *Engine) execute(
 		(len(run.Spec.Tools) > 0 || dynamicTools) {
 		binding, err := readStepResultBinding(s)
 		if err != nil {
-			return s.fail(ctx, err)
+			return fail(err)
 		}
 		bindings[readStepResultTool] = binding
 		tools = append(tools, binding.Tool)
 	}
 	if len(tools) > 128 {
-		return s.fail(ctx, fmt.Errorf("tool count %d exceeds limit of 128", len(tools)))
+		return fail(fmt.Errorf("tool count %d exceeds limit of 128", len(tools)))
 	}
 	bindings[invalidInputTool] = Binding{Policy: durable.ReadOnly}
 	s.bindings = bindings
@@ -343,9 +377,11 @@ func (e *Engine) execute(
 		Handlers: []adk.ChatModelAgentMiddleware{s},
 	})
 	if err != nil {
-		return s.fail(ctx, err)
+		return fail(err)
 	}
-	runner := adk.NewRunner(ctx, adk.RunnerConfig{Agent: chatAgent, CheckPointStore: s})
+	runner := adk.NewRunner(ctx, adk.RunnerConfig{
+		Agent: chatAgent, CheckPointStore: observedCheckpoint{execution: s, observation: observation},
+	})
 	var iter *adk.AsyncIterator[*adk.AgentEvent]
 	if len(s.state.Checkpoint) > 0 {
 		iter, err = runner.Resume(ctx, run.ID)
@@ -393,19 +429,22 @@ func (e *Engine) execute(
 			final = schema.AssistantMessage(*s.state.Final, nil)
 		}
 		if final == nil {
-			return s.fail(ctx, errors.New("Eino runner ended without a final response"))
+			return fail(errors.New("Eino runner ended without a final response"))
 		}
-		return e.Store.CommitBoundary(ctx, run.Lease(), durable.Boundary{
-			Kind:   durable.BoundaryComplete,
-			State:  s.encode(),
-			Output: final.Content,
-		})
+		return observation.committed(
+			outcomeCompleted,
+			e.Store.CommitBoundary(ctx, run.Lease(), durable.Boundary{
+				Kind:   durable.BoundaryComplete,
+				State:  s.encode(),
+				Output: final.Content,
+			}),
+		)
 	}
 	if errors.Is(err, durable.ErrLeaseLost) || ctx.Err() != nil {
 		return err
 	}
 	if marker := s.state.InflightModel; marker != nil {
-		return s.block(ctx, fmt.Sprintf(
+		return block(fmt.Sprintf(
 			"model dispatch #%d (%s) has unknown consumption; automatic replay is disabled: %v",
 			marker.Sequence, marker.Kind, err,
 		))
@@ -415,7 +454,72 @@ func (e *Engine) execute(
 		if delay <= 0 {
 			delay = time.Second * time.Duration(run.Attempt)
 		}
-		return e.Store.Retry(ctx, run.Lease(), s.encode(), err.Error(), delay)
+		return s.commitRetry(ctx, observation, err, delay)
 	}
-	return s.fail(ctx, err)
+	return fail(err)
+}
+
+// The Run row can already belong to a new epoch when Defer returns. The first
+// deferral or failure event after this claim is the result of our committed Defer.
+func (e *Engine) deferredOutcome(ctx context.Context, run *durable.Run) string {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), goalCommitTimeout)
+	defer cancel()
+	after := run.EventSeq
+	for {
+		events, err := e.Store.Events(ctx, run.OwnerID, run.ID, after)
+		if err != nil || len(events) == 0 {
+			slog.WarnContext(ctx, "read committed workspace deferral outcome", "runID", run.ID, "err", err)
+			break
+		}
+		for _, event := range events {
+			switch event.Kind {
+			case "RunDeferred":
+				return outcomeRequeued
+			case "RunFailed":
+				return outcomeFailed
+			}
+			after = event.Seq
+		}
+	}
+	// Defer already committed, so use the deadline only when its event cannot be read.
+	if time.Now().Before(run.Deadline) {
+		return outcomeRequeued
+	}
+	return outcomeFailed
+}
+
+func (s *execution) commitRetry(
+	ctx context.Context,
+	obs *executionObservation,
+	cause error,
+	delay time.Duration,
+) error {
+	if err := s.store.Retry(ctx, s.run.Lease(), s.encode(), cause.Error(), delay); err != nil {
+		return err
+	}
+	// Attempt and MaxAttempts are fixed under the successfully committed lease.
+	if s.run.Attempt >= s.run.MaxAttempts {
+		recordSpanError(trace.SpanFromContext(ctx), cause)
+		return obs.committed(outcomeFailed, nil)
+	}
+	if obs.requeueReason != ZeroConsumptionNone {
+		obs.metrics.modelRetryTotal.WithLabelValues(obs.requeueKind, string(obs.requeueReason), "requeue").Inc()
+	}
+	return obs.committed(outcomeRequeued, nil)
+}
+
+// The ADK checkpoint store commits pauses (including delegated child creation).
+// Capture that commit even if cancellation follows it before the iterator wakes.
+type observedCheckpoint struct {
+	*execution
+	observation *executionObservation
+}
+
+func (c observedCheckpoint) Set(ctx context.Context, id string, checkpoint []byte) error {
+	pausing := c.decision == nil && c.pending != nil
+	err := c.execution.Set(ctx, id, checkpoint)
+	if pausing {
+		return c.observation.committed(outcomePaused, err)
+	}
+	return err
 }

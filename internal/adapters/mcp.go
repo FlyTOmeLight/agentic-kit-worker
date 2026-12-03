@@ -20,6 +20,7 @@ import (
 
 	"github.com/FlyTOmeLight/agentic-kit-api/pkg/agent"
 	"github.com/FlyTOmeLight/agentic-kit-api/pkg/durable"
+	"github.com/FlyTOmeLight/agentic-kit-api/pkg/telemetry"
 	"github.com/cloudwego/eino/components/tool"
 	"github.com/cloudwego/eino/schema"
 	"github.com/eino-contrib/jsonschema"
@@ -89,6 +90,7 @@ type mcpTransport struct {
 func (t mcpTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	ctx := req.Context()
 	req = req.Clone(ctx)
+	telemetry.InjectTraceParentHeader(ctx, req.Header)
 	if t.token != "" {
 		req.Header.Set("Authorization", "Bearer "+t.token)
 	}

@@ -28,7 +28,7 @@ func run() error {
 	path := flag.String("config", os.Getenv("CONFIG_FILE"), "TOML configuration file")
 	logPath := flag.String("log-config", os.Getenv("LOG_CONFIG_FILE"), "logger TOML configuration file")
 	flag.Parse()
-	options := app.Options{ConfigPath: *path}
+	options := app.Options{ConfigPath: *path, Setup: service.SetupHTTP}
 	if *logPath != "" {
 		cfg, err := logger.ParseConfigFile(*logPath)
 		if err != nil {

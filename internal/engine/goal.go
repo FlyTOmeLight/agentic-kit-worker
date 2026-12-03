@@ -6,6 +6,10 @@ import (
 	"time"
 
 	"github.com/FlyTOmeLight/agentic-kit-api/pkg/durable"
+	"github.com/FlyTOmeLight/agentic-kit-api/pkg/telemetry"
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 
 	sandboxAdapter "github.com/FlyTOmeLight/agentic-kit-worker/internal/adapters/sandbox"
 )
@@ -28,15 +32,27 @@ func runReleaseMode(run *durable.Run) sandboxAdapter.ReleaseMode {
 	}
 }
 
+func (w *Worker) claimEvaluation(ctx context.Context, runID string) (*durable.Run, error) {
+	started := time.Now()
+	run, err := w.Engine.Store.ClaimEvaluation(ctx, w.ID, w.Lease, runID)
+	w.metrics().observeClaim(evaluationKind, started, err)
+	return run, err
+}
+
 func (w *Worker) advanceGoal(ctx context.Context, current *durable.Run) (sandboxAdapter.ReleaseMode, *durable.Run) {
 	if current == nil || current.GoalID == "" || !current.Status.Terminal() {
 		return runReleaseMode(current), nil
 	}
+	ctx, span := otel.Tracer(tracerName).Start(ctx, "worker.goal.advance", trace.WithAttributes(
+		attribute.String("goal.id", current.GoalID), attribute.String("run.id", current.ID),
+	))
+	defer span.End()
 	if current.EvaluationDeadline == nil {
 		return w.advanceGoalState(ctx, current), nil
 	}
-	claimed, err := w.Engine.Store.ClaimEvaluation(ctx, w.ID, w.Lease, current.ID)
+	claimed, err := w.claimEvaluation(ctx, current.ID)
 	if err != nil {
+		recordSpanError(span, err)
 		w.logf("run %s claim evaluation failed: %v", current.ID, err)
 		return runReleaseMode(current), nil
 	}
@@ -51,6 +67,7 @@ func (w *Worker) advanceGoalState(ctx context.Context, current *durable.Run) san
 	fallback := runReleaseMode(current)
 	goal, err := w.Engine.Store.GetGoal(ctx, current.OwnerID, current.GoalID)
 	if err != nil {
+		recordSpanError(trace.SpanFromContext(ctx), err)
 		w.logf("run %s load goal %s failed: %v", current.ID, current.GoalID, err)
 		return fallback
 	}
@@ -62,6 +79,7 @@ func (w *Worker) advanceGoalState(ctx context.Context, current *durable.Run) san
 	if current.Status == durable.Completed && goal.Evaluator.Kind != durable.EvaluatorNone {
 		status, err = w.ensureEvaluation(ctx, current, goal)
 		if err != nil {
+			recordSpanError(trace.SpanFromContext(ctx), err)
 			w.logf("run %s ensure evaluation failed: %v", current.ID, err)
 			return fallback
 		}
@@ -70,6 +88,7 @@ func (w *Worker) advanceGoalState(ctx context.Context, current *durable.Run) san
 	defer cancel()
 	updated, err := w.Engine.Store.CheckGoalProgress(progressCtx, current.OwnerID, goal.ID)
 	if err != nil {
+		recordSpanError(trace.SpanFromContext(ctx), err)
 		w.logf("run %s goal %s progress check failed: %v", current.ID, goal.ID, err)
 	}
 	if current.Status != durable.Completed || status == durable.EvaluationError {
@@ -162,8 +181,10 @@ func (w *Worker) withEvaluationLease(ctx context.Context, run *durable.Run, work
 				return
 			case <-ticker.C:
 				renewCtx, stop := context.WithTimeout(ctx, w.Lease/3)
+				started := time.Now()
 				err := w.Engine.Store.RenewEvaluation(renewCtx, run, w.Lease)
 				stop()
+				w.metrics().observeLeaseRenew(evaluationKind, started, err)
 				if err != nil {
 					cancel()
 					return
@@ -176,7 +197,13 @@ func (w *Worker) withEvaluationLease(ctx context.Context, run *durable.Run, work
 	<-done
 }
 
-func (w *Worker) recoverEvaluation(ctx context.Context, run *durable.Run) {
+func (w *Worker) recoverEvaluation(parent context.Context, run *durable.Run) {
+	parent = telemetry.ContextWithTraceParent(parent, run.TraceParent)
+	ctx, span := otel.Tracer(tracerName).Start(parent, "worker.evaluation.recover",
+		trace.WithSpanKind(trace.SpanKindConsumer),
+		trace.WithAttributes(attribute.String("goal.id", run.GoalID), attribute.String("run.id", run.ID)),
+	)
+	defer span.End()
 	w.withEvaluationLease(ctx, run, func(evalCtx context.Context) {
 		_, receiptErr := w.Engine.Store.GetEvaluation(evalCtx, run.OwnerID, run.GoalID, run.ID)
 		mode := sandboxAdapter.ReleaseDetach
@@ -187,6 +214,7 @@ func (w *Worker) recoverEvaluation(ctx context.Context, run *durable.Run) {
 				return
 			}
 		case !errors.Is(receiptErr, durable.ErrNotFound):
+			recordSpanError(span, receiptErr)
 			w.logf("run %s load evaluation for recovery failed: %v", run.ID, receiptErr)
 			return
 		}
@@ -196,6 +224,7 @@ func (w *Worker) recoverEvaluation(ctx context.Context, run *durable.Run) {
 		}
 		env, err := w.ResumeEvaluationEnvironment(evalCtx, run)
 		if err != nil {
+			recordSpanError(span, err)
 			w.logf("run %s resume evaluation environment failed: %v", run.ID, err)
 			return
 		}
@@ -210,6 +239,7 @@ func (w *Worker) recoverEvaluation(ctx context.Context, run *durable.Run) {
 		defer cancel()
 		releaseCtx = sandboxAdapter.WithReleaseEvaluationClaim(releaseCtx, run)
 		if err = env.Close(releaseCtx, mode); err != nil {
+			recordSpanError(span, err)
 			w.logf("run %s release evaluation environment failed: %v", run.ID, err)
 		}
 	})

@@ -273,7 +273,7 @@ Poll = "1s"
 		wantErr bool
 	}{
 		{name: "omitted"},
-		{name: "empty table discarded by framework", pricing: "[Pricing]\n"},
+		{name: "empty table has no legacy options", pricing: "[Pricing]\n"},
 		{name: "empty models", pricing: "[Pricing]\nModels = []\n", wantErr: true},
 		{name: "configured models", pricing: "[[Pricing.Models]]\nName = \"test\"\nInputPerMillion = 1\nOutputPerMillion = 2\n", wantErr: true},
 	} {
@@ -293,5 +293,49 @@ BaseURL = "https://api.example.com"
 TokenEnv = ""
 `)); err == nil || !strings.Contains(err.Error(), "ControlPlane.TokenEnv") {
 		t.Fatalf("expected ControlPlane.TokenEnv validation error, got %v", err)
+	}
+}
+
+func TestTelemetryConfig(t *testing.T) {
+	t.Setenv("DATABASE_URL", "postgres://localhost/db")
+	t.Setenv("TELEMETRY_ENABLED", "false")
+	t.Setenv("TELEMETRY_SAMPLE_RATIO", "-1")
+	t.Setenv("OTEL_EXPORTER_OTLP_ENDPOINT", "unusable")
+	t.Setenv("OTEL_EXPORTER_OTLP_INSECURE", "invalid")
+	t.Setenv("OTEL_TRACES_SAMPLER_ARG", "always_on")
+	t.Setenv("TELEMETRY_OTLP_ENDPOINT", "")
+	t.Setenv("TELEMETRY_OTLP_INSECURE", "false")
+	t.Setenv("METRICS_ENABLE", "false")
+	path := filepath.Join("..", "..", "conf", "server", "config.toml")
+	cfg, err := decodeConfig(t, path)
+	if err != nil || cfg.Telemetry.Enabled || cfg.HTTPServer.MetricsEnable ||
+		cfg.Telemetry.OTLPEndpoint != "" || cfg.Telemetry.Insecure {
+		t.Fatalf(
+			"disabled settings: metrics=%v telemetry=%+v err=%v",
+			cfg.HTTPServer.MetricsEnable,
+			cfg.Telemetry,
+			err,
+		)
+	}
+	t.Setenv("TELEMETRY_ENABLED", "true")
+	if _, err = decodeConfig(t, path); err == nil || !strings.Contains(err.Error(), "Telemetry.SampleRatio") {
+		t.Fatalf("invalid ratio should fail while enabled: %v", err)
+	}
+	t.Setenv("TELEMETRY_SAMPLE_RATIO", "0.25")
+	t.Setenv("TELEMETRY_OTLP_ENDPOINT", "unusable")
+	if _, err = decodeConfig(t, path); err == nil || !strings.Contains(err.Error(), "Telemetry.OTLPEndpoint") {
+		t.Fatalf("invalid endpoint should fail while enabled: %v", err)
+	}
+	t.Setenv("TELEMETRY_SERVICE_NAME", "test-worker")
+	t.Setenv("TELEMETRY_OTLP_ENDPOINT", "http://localhost:4318")
+	t.Setenv("TELEMETRY_OTLP_INSECURE", "true")
+	t.Setenv("METRICS_ENABLE", "true")
+	t.Setenv("ADMIN_LISTEN_ADDR", "127.0.0.1:9090")
+	cfg, err = decodeConfig(t, path)
+	if err != nil || !cfg.Telemetry.Enabled || !cfg.Telemetry.Insecure ||
+		cfg.Telemetry.OTLPEndpoint != "http://localhost:4318" ||
+		cfg.Telemetry.ServiceName != "test-worker" || cfg.Telemetry.SampleRatio == nil || *cfg.Telemetry.SampleRatio != 0.25 ||
+		!cfg.HTTPServer.MetricsEnable || cfg.HTTPServer.AdminListen != "127.0.0.1:9090" {
+		t.Fatalf("enabled settings: metrics=%+v telemetry=%+v err=%v", cfg.HTTPServer, cfg.Telemetry, err)
 	}
 }

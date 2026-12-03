@@ -42,22 +42,21 @@ func (s *Worker) Start(ctx context.Context) error {
 }
 
 func (s *Worker) Stop(ctx context.Context) error {
-	defer func() {
-		for _, closeFn := range s.closers {
-			_ = closeFn()
+	if s.cancel != nil {
+		s.cancel()
+		select {
+		case <-s.done:
+		case <-ctx.Done():
+			// The framework will retry Stop, keeping borrowed dependencies open.
+			return ctx.Err()
 		}
-	}()
-	if s.cancel == nil {
+	}
+	for _, closeFn := range s.closers {
+		_ = closeFn()
+	}
+	s.closers = nil
+	if errors.Is(s.err, context.Canceled) {
 		return nil
 	}
-	s.cancel()
-	select {
-	case <-s.done:
-		if errors.Is(s.err, context.Canceled) {
-			return nil
-		}
-		return s.err
-	case <-ctx.Done():
-		return ctx.Err()
-	}
+	return s.err
 }

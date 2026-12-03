@@ -7,6 +7,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/FlyTOmeLight/agentic-kit-api/pkg/telemetry"
 	"github.com/FlyTOmeLight/server-go/conf"
 	"github.com/FlyTOmeLight/server-go/db"
 	frameworkredis "github.com/FlyTOmeLight/server-go/redis"
@@ -28,6 +29,7 @@ type Config struct {
 	Compaction   CompactionConfig
 	ModelRetry   ModelRetryConfig
 	HTTPServer   conf.HTTPServerConfig
+	Telemetry    telemetry.Config
 }
 
 type CredentialsConfig struct {
@@ -38,7 +40,7 @@ type CredentialsConfig struct {
 type PricingConfig map[string]any
 
 func (c PricingConfig) Validate() error {
-	if c != nil {
+	if len(c) != 0 {
 		return errors.New(
 			"worker Pricing configuration is no longer accepted; configure pricing on the API and use frozen Run snapshots",
 		)
@@ -118,6 +120,9 @@ type EvaluatorConfig struct {
 }
 
 func (cfg Config) Validate() error {
+	if err := cfg.Telemetry.Validate(); err != nil {
+		return err
+	}
 	if cfg.DB.Driver != db.DriverPostgreSQL {
 		return errors.New("DB.Driver must be PostgreSQL")
 	}

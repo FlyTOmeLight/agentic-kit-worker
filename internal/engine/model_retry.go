@@ -334,13 +334,22 @@ func (s *execution) retryModel(
 ) error {
 	marker := s.state.InflightModel
 	s.state.InflightModel = nil
+	observation := observationFromContext(ctx)
 	switch reason {
 	case zeroQuota, zeroDNSNotFound:
+		if observation != nil {
+			observation.metrics.modelRetryTotal.WithLabelValues(marker.Kind, string(reason), "rejected_no_retry").
+				Inc()
+		}
 		s.retry = false
 		return fmt.Errorf("%s request rejected with zero consumption (%s): %w", marker.Kind, reason, callErr)
 	}
 	delay, local := s.modelRetry.delay(retry, retryAfter)
 	if !local {
+		if observation != nil {
+			observation.requeueKind = marker.Kind
+			observation.requeueReason = reason
+		}
 		s.retry = true
 		s.retryDelay = delay
 		return fmt.Errorf("%s request rejected with zero consumption (%s): %w", marker.Kind, reason, callErr)
@@ -395,6 +404,9 @@ func (s *execution) retryModel(
 		s.state.InflightModel = nil
 		s.retry = !errors.Is(err, durable.ErrLeaseLost)
 		return err
+	}
+	if observation != nil {
+		observation.metrics.modelRetryTotal.WithLabelValues(marker.Kind, string(reason), "local_retry").Inc()
 	}
 	return nil
 }

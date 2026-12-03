@@ -7,6 +7,15 @@ Listen = "${env:LISTEN_ADDR:127.0.0.1:8081}"
 ReadTimeout = 10000
 WriteTimeout = 10000
 IdleTimeout = 60000
+AdminListen = "${env:ADMIN_LISTEN_ADDR:}"
+MetricsEnable = "${env:METRICS_ENABLE:false}"
+
+[Telemetry]
+Enabled = "${env:TELEMETRY_ENABLED:false}"
+ServiceName = "${env:TELEMETRY_SERVICE_NAME:agentic-kit-worker}"
+OTLPEndpoint = "${env:TELEMETRY_OTLP_ENDPOINT:}"
+Insecure = "${env:TELEMETRY_OTLP_INSECURE:false}"
+SampleRatio = "${env:TELEMETRY_SAMPLE_RATIO:1.0}"
 
 [DB]
 Driver = "PostgreSQL"

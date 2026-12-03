@@ -2,7 +2,7 @@
 
 独立部署的 Agent 执行进程。从 PostgreSQL 领取任务，用 Eino ADK `ChatModelAgent + Runner` 执行单 Agent ReAct。Eino 管理模型／工具循环、消息上下文和 checkpoint；平台保存 checkpoint、执行权与工具结果，进程重启后由其他实例接管。
 
-Worker 在 `go.mod` 中固定配套的 `agentic-kit-api` 版本。构建前需确保该版本能从 Go 模块源下载。当前使用 Go 1.27.1、server-go v0.17.1 和 Eino v0.9.2。运行方式、模块认证与可选 `go work` 联合开发见 [API 启动说明](https://github.com/FlyTOmeLight/agentic-kit-api/blob/main/README.md)。
+Worker 在 `go.mod` 中固定配套的 `agentic-kit-api` 版本。P2-10 使用本地 API 工作区联编，独立构建依赖发布包含 `pkg/telemetry` 与 `Run.TraceParent` 的 API 版本并更新 Worker 引用。当前使用 Go 1.27.1、server-go v0.18.1 和 Eino v0.9.2。运行方式、模块认证与可选 `go work` 联合开发见 [API 启动说明](https://github.com/FlyTOmeLight/agentic-kit-api/blob/main/README.md)。
 私有 GitHub 模块的模块校验将关闭：`GONOSUMDB=github.com/FlyTOmeLight/*`（默认 Go 环境通过 `GOPRIVATE` 也能达到相同效果）。
 
 ## 项目结构
@@ -68,7 +68,7 @@ export DATABASE_URL='postgres://<user>:<password>@<host>:5432/<database>?sslmode
 go run ./cmd/worker -log-config conf/server/logger.toml
 ```
 
-应用通过 server-go v0.17.1 的 `app.Run` 加载一份配置快照。配置路径按 `-config`、`CONFIG_FILE`、`SERVER_CONFIG_PATH`、`conf/server/config.toml` 的顺序选取，文件必须存在。自定义文件可通过 `go run ./cmd/worker -config /absolute/path/config.toml` 指定。
+应用通过 server-go v0.18.1 的 `app.Run` 加载一份配置快照。配置路径按 `-config`、`CONFIG_FILE`、`SERVER_CONFIG_PATH`、`conf/server/config.toml` 的顺序选取，文件必须存在。自定义文件可通过 `go run ./cmd/worker -config /absolute/path/config.toml` 指定。
 
 应用配置支持框架的 `${env:NAME[:default]}`、`${file:/path}` 和 `${secret:...}` 占位符。环境变量通过文件中的占位符读取，不自动覆盖任意 TOML 字段。占位符缺少必需值或无法解析时，启动失败。随附配置使用以下字段：
 
@@ -81,6 +81,8 @@ go run ./cmd/worker -log-config conf/server/logger.toml
 | DB.ConnMaxIdleTime | — | 300 秒 |
 | Redis.Addrs / Redis.DB | — | 可选，配置后与 API 共享 Redis 推送实时逐 token/思考增量 |
 | HTTPServer.Listen | LISTEN_ADDR | 127.0.0.1:8081 |
+| HTTPServer.AdminListen | ADMIN_LISTEN_ADDR | 空，诊断路由使用主监听地址 |
+| HTTPServer.MetricsEnable | METRICS_ENABLE | false |
 | RunMode | GIN_MODE | release |
 | HTTPServer.ReadTimeout / WriteTimeout / IdleTimeout | — | 10000 / 10000 / 60000 毫秒 |
 | Worker.Concurrency | WORKER_CONCURRENCY | 4，必须大于 0 |
@@ -103,9 +105,23 @@ Enabled = true
 
 开关关闭时，Worker 拒绝装配要求浏览器工具的 Run，阻止浏览器 Goal 续轮和浏览器 SubAgent 派发。
 
+### 可观测性
+
+| TOML 字段 | 环境变量 | 默认值或含义 |
+| --- | --- | --- |
+| Telemetry.Enabled | TELEMETRY_ENABLED | false，保留宿主已有的 OpenTelemetry 配置 |
+| Telemetry.ServiceName | TELEMETRY_SERVICE_NAME | agentic-kit-worker |
+| Telemetry.OTLPEndpoint | TELEMETRY_OTLP_ENDPOINT | 空，配置 OTLP/HTTP 收集器地址后才导出 |
+| Telemetry.Insecure | TELEMETRY_OTLP_INSECURE | false，裸 `host:port` 默认使用 HTTPS |
+| Telemetry.SampleRatio | TELEMETRY_SAMPLE_RATIO | 1.0，范围为 0 到 1，远程父 span 的采样决策优先 |
+
+Worker 从持久化 Run 恢复 W3C 父上下文，关联模型轮次、摘要、工具、Goal 推进与评估恢复。HTTP 模型和工具请求传播 `traceparent`。进程停机时，遥测在 Worker 收尾和实时流排空后关闭并刷新。修改 `[Telemetry]` 后重启进程。
+
+启用 `MetricsEnable` 后，Prometheus 可以访问 `/metrics`。设有 `AdminListen` 时，只在管理监听地址暴露该路径。领取次数及耗时按工作类型和结果区分，续期次数区分成功、租约丢失和其他错误，续期耗时按工作类型记录。Run 指标同时记录在途并发和每个执行 epoch 的结果耗时。明确零消费的模型及摘要拒绝按本地重试、重新入队和禁止重试分别计数。指标标签不包含 Run、会话、租户或 Worker 标识。
+
 ### 模型计价
 
-API 在接受 Run 时冻结计价方式。Worker 只读取 `Spec.PricingFrozen` 和 `Spec.PricingSnapshot`，不查询部署价格表。Worker 配置中的 `[Pricing]` 参数（包括 `Models = []`）会明确导致启动失败，请将价格表迁移到 API。框架会丢弃不含任何参数的空 TOML 表，空 `[Pricing]` 与未配置等效。
+API 在接受 Run 时冻结计价方式。Worker 只读取 `Spec.PricingFrozen` 和 `Spec.PricingSnapshot`，不查询部署价格表。Worker 配置中的 `[Pricing]` 参数（包括 `Models = []`）会明确导致启动失败，请将价格表迁移到 API。空 `[Pricing]` 与未配置等效。
 
 `PricingFrozen = true` 且 `PricingSnapshot = nil` 表示仅 token 计量，费用记录为 0；如果 Goal 设置 `MaxCostUSD > 0`，则在模型或摘要调用前失败。有快照时按 USD / 1M tokens 计算：`Version` 必须非空且不含换行或回车，`Model`、`BaseURL` 必须与 Run 模型完全匹配，输入、缓存输入和输出价格必须是非负有限数。缓存输入价省略时使用输入价，显式 0 表示免费。`PricingFrozen = false` 的旧 Run 在适配器构建前失败，须经 API 重新提交。
 

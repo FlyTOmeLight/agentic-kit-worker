@@ -17,6 +17,7 @@ import (
 
 	"github.com/FlyTOmeLight/agentic-kit-api/pkg/browserpolicy"
 	"github.com/FlyTOmeLight/agentic-kit-api/pkg/durable"
+	"github.com/FlyTOmeLight/agentic-kit-api/pkg/telemetry"
 	"github.com/cloudwego/eino-ext/components/model/openai"
 	"github.com/cloudwego/eino/adk"
 	"github.com/cloudwego/eino/adk/filesystem"
@@ -74,13 +75,23 @@ func NewBuilder(opts BuilderOptions) *Builder {
 	}
 }
 
+type traceTransport struct {
+	base http.RoundTripper
+}
+
+func (t traceTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	req = req.Clone(req.Context())
+	telemetry.InjectTraceParentHeader(req.Context(), req.Header)
+	return t.base.RoundTrip(req)
+}
+
 type retryAfterTransport struct {
 	base http.RoundTripper
 }
 
 func (t retryAfterTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	first := engine.ObserveHTTPAttempt(req.Context())
-	resp, err := t.base.RoundTrip(req)
+	resp, err := (traceTransport{base: t.base}).RoundTrip(req)
 	if resp != nil {
 		engine.ObserveHTTPStatus(req.Context(), resp.StatusCode)
 		if first && err == nil && resp.StatusCode == http.StatusTooManyRequests {
@@ -248,6 +259,7 @@ func (b *Builder) Build(
 				credentials: credentials,
 				client: &http.Client{
 					Timeout:       2 * time.Minute,
+					Transport:     traceTransport{base: http.DefaultTransport},
 					CheckRedirect: func(_ *http.Request, _ []*http.Request) error { return http.ErrUseLastResponse },
 				},
 			},
@@ -565,6 +577,7 @@ type executionTransport struct{ scope *durable.Scope }
 
 func (t executionTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	copy := req.Clone(req.Context())
+	telemetry.InjectTraceParentHeader(copy.Context(), copy.Header)
 	identity := engine.ExecutionContext(req.Context())
 	copy.Header.Set("X-Agentic-Run-ID", identity.RunID)
 	copy.Header.Set("X-Agentic-Epoch", strconv.FormatInt(identity.Epoch, 10))
