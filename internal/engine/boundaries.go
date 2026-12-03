@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/http"
 	"path"
 	"strings"
 	"sync"
@@ -36,8 +37,8 @@ const (
 var errStreamIdleTimeout = errors.New("model stream idle timeout")
 
 // WrapModel binds boundaryModel directly around s.model so collectStream controls
-// streaming and callback delivery. Do not enable ADK ModelFailoverConfig alongside
-// this wrapper, because failover lives in the bypassed inner ADK layer.
+// streaming and callback delivery. Keep ADK ModelFailoverConfig and ModelRetryConfig
+// disabled so every dispatch is controlled by the durable boundary.
 func (s *execution) WrapModel(
 	_ context.Context,
 	_ model.BaseChatModel,
@@ -93,7 +94,7 @@ func (m *boundaryModel) generateOnce(
 
 func (m *boundaryModel) collectStream(
 	ctx context.Context, input []*schema.Message, opts ...model.Option,
-) (result *schema.Message, resultErr error) {
+) (result *schema.Message, streamEstablished bool, resultErr error) {
 	if !components.IsCallbacksEnabled(m.BaseChatModel) {
 		ctx = callbacks.OnStart(ctx, input)
 		defer func() {
@@ -121,17 +122,18 @@ func (m *boundaryModel) collectStream(
 	timer := time.AfterFunc(firstChunkTimeout, func() { cancel(errStreamIdleTimeout) })
 	defer timer.Stop()
 	reader, err := m.BaseChatModel.Stream(streamCtx, input, opts...)
+	streamEstablished = err == nil && reader != nil
 	if reader != nil {
 		defer reader.Close()
 	}
 	if ctx.Err() == nil && streamCtx.Err() != nil {
-		return nil, context.Cause(streamCtx)
+		return nil, streamEstablished, context.Cause(streamCtx)
 	}
 	if err != nil {
-		return nil, err
+		return nil, streamEstablished, err
 	}
 	if reader == nil {
-		return nil, errors.New("model returned no stream")
+		return nil, streamEstablished, errors.New("model returned no stream")
 	}
 	s := m.execution
 	var publisher DeltaPublisher
@@ -162,7 +164,7 @@ func (m *boundaryModel) collectStream(
 	for {
 		chunk, receiveErr := reader.Recv()
 		if ctx.Err() == nil && streamCtx.Err() != nil {
-			return nil, context.Cause(streamCtx)
+			return nil, streamEstablished, context.Cause(streamCtx)
 		}
 		if chunk != nil {
 			timer.Reset(idleTimeout)
@@ -180,16 +182,16 @@ func (m *boundaryModel) collectStream(
 		}
 	}
 	if len(chunks) == 0 {
-		return nil, streamErr
+		return nil, streamEstablished, streamErr
 	}
 	msg, err := schema.ConcatMessages(chunks)
 	if err != nil {
-		return nil, err
+		return nil, streamEstablished, err
 	}
 	if streamErr == nil {
 		adk.EnsureMessageID(msg)
 	}
-	return msg, streamErr
+	return msg, streamEstablished, streamErr
 }
 
 func (m *boundaryModel) call(
@@ -212,23 +214,51 @@ func (m *boundaryModel) call(
 		if err != nil {
 			return nil, err
 		}
-		streaming := m.useStreaming()
-		var msg *schema.Message
 		var callErr error
-		if streaming {
-			msg, callErr = m.collectStream(ctx, prepared, opts...)
-		} else {
-			msg, callErr = m.generateOnce(ctx, prepared, opts...)
-		}
-		generated := msg != nil && (msg.Content != "" || msg.ReasoningContent != "" || len(msg.ToolCalls) > 0)
-		if streaming && callErr != nil && !generated && !hasModelUsage(msg) &&
-			isStreamOptionsUnsupportedError(callErr) {
-			s.state.StreamFallback = true
-			msg, callErr = m.generateOnce(ctx, prepared, opts...)
-			generated = msg != nil &&
-				(msg.Content != "" || msg.ReasoningContent != "" || len(msg.ToolCalls) > 0)
-		}
-		if generated || hasModelUsage(msg) || !isContextOverflowError(callErr) {
+		for transientRetry := 0; ; transientRetry++ {
+			streaming := m.useStreaming()
+			callCtx, observed := observeModelAttempt(ctx)
+			var msg *schema.Message
+			var streamEstablished bool
+			if streaming {
+				msg, streamEstablished, callErr = m.collectStream(callCtx, prepared, opts...)
+			} else {
+				msg, callErr = m.generateOnce(callCtx, prepared, opts...)
+			}
+			if streaming && !streamEstablished && !hasModelOutput(msg) && !hasModelUsage(msg) &&
+				observed.allowsHTTPRejection(http.StatusBadRequest) &&
+				isStreamOptionsUnsupportedError(callErr) {
+				s.state.StreamFallback = true
+				callCtx, observed = observeModelAttempt(ctx)
+				msg, callErr = m.generateOnce(callCtx, prepared, opts...)
+			}
+			generated, hasUsage := hasModelOutput(msg), hasModelUsage(msg)
+			reason := s.modelRetry.classify(
+				ctx,
+				callErr,
+				callCtx.Err(),
+				generated,
+				hasUsage,
+				streamEstablished,
+				observed,
+			)
+			if reason != ZeroConsumptionNone {
+				if err := s.retryModel(
+					ctx,
+					transientRetry,
+					reason,
+					time.Duration(observed.retryAfter.Load()),
+					callErr,
+				); err != nil {
+					return nil, err
+				}
+				continue
+			}
+			if !generated && !hasUsage && !streamEstablished &&
+				observed.allowsHTTPRejection(http.StatusBadRequest) &&
+				isContextOverflowError(callErr) {
+				break
+			}
 			// Match Eino's bypassed callback wrapper, which drops partial messages
 			// returned alongside an error when the underlying model disables callbacks.
 			if callErr != nil && !components.IsCallbacksEnabled(m.BaseChatModel) {
@@ -279,6 +309,10 @@ func (m *boundaryModel) call(
 	}
 }
 
+func hasModelOutput(msg *schema.Message) bool {
+	return msg != nil && (msg.Content != "" || msg.ReasoningContent != "" || len(msg.ToolCalls) > 0)
+}
+
 func hasModelUsage(msg *schema.Message) bool {
 	return msg != nil && msg.ResponseMeta != nil && msg.ResponseMeta.Usage != nil
 }
@@ -306,6 +340,9 @@ func (m *boundaryModel) prepareAttempt(
 	options := model.GetCommonOptions(&model.Options{}, opts...)
 	input, info, _, err := s.prepareModelInput(ctx, input, options.Tools, attempt, targetTokens, targetBytes)
 	if err != nil {
+		return nil, nil, err
+	}
+	if err := s.waitRetryNotBefore(ctx); err != nil {
 		return nil, nil, err
 	}
 	if err := s.store.CheckUsageBudget(ctx, s.run.Lease()); err != nil {

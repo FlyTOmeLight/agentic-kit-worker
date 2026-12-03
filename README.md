@@ -11,7 +11,22 @@ Worker 在 `boundaryModel` 中用 API 的 `context-v4` 统一构建每次模型�
 
 接近预算时，Worker 先预览旧工具结果、缩短长参数，必要时用带步骤 ID 的短条替代旧结果。仍超过目标时，Worker 按完整工具批次保留近期消息，把较早的内容分块交给模型滚动摘要。每块沿用 Run 的冻结计价并单独记录用量。连续三次可归因的摘要失败会打开熔断器，计数随执行状态保存。摘要无法达到目标时，Worker 可从模型输入移除最早的完整轮次，保留原始目标、人工澄清或审核结果及 steer。
 
-只有供应方明确返回上下文溢出且没有用量时，Worker 才清除该次派发标记，写入 `ModelOverflowRejected` 并缩小输入。主模型最多重试五次，达到输入下限、请求无法继续缩小或重试用完仍被拒绝时进入 `Failed`。无法确定消费的调用仍进入 `Blocked`，由人工通过 `Unblock` 恢复。
+供应方明确拒绝过长的上下文且没有返回用量时，Worker 清除该次派发标记，写入 `ModelOverflowRejected` 并缩小输入。主模型最多做五次溢出重试。达到输入下限、请求无法继续缩小或重试用完仍被拒绝时，Run 进入 `Failed`。
+
+主模型和摘要模型支持明确零消费重试。HTTP 429、请求尚未写入时的非超时 TCP 建连失败或 DNS 失败可触发重试。429 的 `insufficient_quota` 和 DNS 名称不存在直接进入 `Failed`。已建立的流在接收阶段中断且没有可记账用量，或其他消费未知的调用，仍进入 `Blocked`，由人工通过 `Unblock` 恢复。
+
+`[ModelRetry]` 默认启用。Worker 在每次本地退避前，持久化清除在途标记并按 PostgreSQL 时钟保存最早重试时间。接管者同样按数据库时钟判断冷却是否到期，到期后复查预算，再写回标记并请求模型。等待使用指数退避加 Equal Jitter，并遵守 429 的 `Retry-After-Ms` 或 `Retry-After`（HTTP-date 优先相对上游响应 `Date` 头换算）。本地次数耗尽或服务端要求的等待超过单次上限时，按 `MaxDelay` 与服务端等待的较大值重新入队，最长等待取 5 分钟与 `MaxDelay` 的较大值，仍受 Run 剩余尝试次数限制。若上游模型经由自带 POST 自动重试的 L7 网关或路由器访问，应设 `Enabled = false` 退回纯 fail-closed。
+
+重定向或重复写出请求头后，如果调用失败且用量未知，Worker 保留在途标记。零消费重试、上下文溢出和流式参数回退依赖真实 HTTP 状态。Worker 检查 429 正文中是否有用量或输出，正文超出 64 KiB、读取失败或携带 SSE 流时保留在途标记。每块通过校验的摘要及其游标与用量同事务保存，末块进度保留到会话压缩提交成功，接管者可在输入一致时继续压缩。
+
+| 配置 | 环境变量 | 默认值 |
+| --- | --- | --- |
+| `Enabled` | `WORKER_MODEL_RETRY_ENABLED` | `true`，设为 `false` 后关闭明确零消费分类 |
+| `MaxRetries` | `WORKER_MODEL_RETRY_MAX_RETRIES` | `3`，设为 `0` 时直接由 Run 处理零消费结果 |
+| `BaseDelay` | `WORKER_MODEL_RETRY_BASE_DELAY` | `1s`，本地退避基数 |
+| `MaxDelay` | `WORKER_MODEL_RETRY_MAX_DELAY` | `30s`，本地单次退避上限 |
+
+时间配置使用 `"100ms"`、`"1s"` 这样的带单位字符串，至少为 1ms，且 `BaseDelay` 不得超过 `MaxDelay`。
 
 上下文压缩只改当前请求的消息投影。Eino checkpoint、`durable_step` 和 `agent_message` 保留原始事实。启用工具或工具集的 Run 可调用只读工具 `read_step_result`，通过本 Run 的步骤 ID 和字节偏移读取完整工具结果，按 UTF-8 边界分页。Run 成功后摘要和保留边界才提升到 Session，后续 Run 冻结该摘要及保留的消息。
 
@@ -118,6 +133,8 @@ make integration
 Eino 接入回归覆盖工具调用前已有原生 checkpoint、结果不明时暂停并接受人工确认、同轮多工具顺序、重复 provider ID、跨 checkpoint 的轮次上限、提示词原文与历史，以及旧状态拒绝执行。
 
 `TestProcessKillResumesWithoutRepeatingTool` 会通过真实 HTTP API 提交任务，构建并启动真实 `cmd/worker` 二进制，在工具结果保存、后续模型请求已派发但 usage 尚未提交时强制杀掉该进程，再启动替代执行者。它检查 runID 不变、epoch 增加、工具调用仅一次、任务进入 `Blocked`，并验证无 Redis 情况下的 SSE 回放包含 `RunBlocked`。此时消费未知，Worker 不会自动重放模型请求。
+
+`TestProcessKillDuringModelRetryBackoff` 在后续模型请求明确返回 429 且 PostgreSQL 中的在途标记已清除后强杀 Worker，验证替代进程接管并完成同一个 Run，已提交的工具结果可以复用。
 
 人工检查后可调用 API 的 `POST /v1/runs/{id}/unblock`，提交当前阻断 epoch 和非空 reason，接受未知消费并授权重新派发。`TestUnblockResumesWithoutRepeatingCompletedTools` 覆盖主模型和摘要的人工恢复：保留 checkpoint 与已完成工具，不把未知 usage 补成 0。模型和工具服务是受控 HTTP 测试服务，不调用付费模型。
 

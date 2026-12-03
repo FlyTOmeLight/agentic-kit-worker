@@ -102,6 +102,10 @@ func newEngine(cfg *config.Config, store *durable.Store) (*engine.Engine, error)
 	if err := cfg.Pricing.Validate(); err != nil {
 		return nil, err
 	}
+	modelRetry, err := cfg.ModelRetry.Policy()
+	if err != nil {
+		return nil, err
+	}
 	var denied []string
 	if cfg.Evaluator.TokenEnv != "" {
 		denied = append(denied, cfg.Evaluator.TokenEnv)
@@ -124,6 +128,7 @@ func newEngine(cfg *config.Config, store *durable.Store) (*engine.Engine, error)
 		Store:                   store,
 		Build:                   builder.Build,
 		Summarizer:              adapters.Summarizer{Credentials: credentials},
+		ModelRetry:              modelRetry,
 		CompactionMaxBytes:      cfg.Compaction.MaxInputBytes,
 		StreamFirstChunkTimeout: cfg.Worker.StreamFirstChunkTimeout,
 		StreamIdleTimeout:       cfg.Worker.StreamIdleTimeout,

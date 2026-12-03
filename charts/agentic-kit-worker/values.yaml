@@ -37,6 +37,12 @@ applicationConfig: |
   StreamFirstChunkTimeout = "${env:WORKER_STREAM_FIRST_CHUNK_TIMEOUT:5m}"
   StreamIdleTimeout = "${env:WORKER_STREAM_IDLE_TIMEOUT:2m}"
 
+  [ModelRetry]
+  Enabled = "${env:WORKER_MODEL_RETRY_ENABLED:true}"
+  MaxRetries = "${env:WORKER_MODEL_RETRY_MAX_RETRIES:3}"
+  BaseDelay = "${env:WORKER_MODEL_RETRY_BASE_DELAY:1s}"
+  MaxDelay = "${env:WORKER_MODEL_RETRY_MAX_DELAY:30s}"
+
   # 多租户生产环境建议启用凭据环境变量白名单，仅放行 Agent 专用凭据前缀。
   # [Credentials]
   # AllowedEnvPrefixes = ["AGENTIC_MODEL_", "AGENTIC_TOOL_", "AGENTIC_MCP_"]

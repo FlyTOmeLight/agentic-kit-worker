@@ -156,7 +156,7 @@ func TestUnpricedSummarySurvivesTakeover(t *testing.T) {
 						if scenario == "total only" {
 							usage = &schema.TokenUsage{TotalTokens: 7}
 						}
-						err := input.RecordUsage(summaryCtx, usage, 7)
+						err := input.RecordUsage(summaryCtx, usage, 7, "")
 						if !errors.Is(err, engine.ErrModelPricingUnavailable) {
 							t.Errorf("summary pricing error=%v", err)
 						}

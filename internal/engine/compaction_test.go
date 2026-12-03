@@ -49,7 +49,8 @@ func TestSummaryAndModelUseSameFrozenPricing(t *testing.T) {
 				input.Spec.PricingSnapshot.InputPerMillion != 2 {
 				t.Fatalf("summary did not receive frozen pricing: %+v", input.Spec)
 			}
-			return "previous work summary", input.RecordUsage(summaryCtx, usage, 1_100_000)
+			const summary = "previous work summary"
+			return summary, input.RecordUsage(summaryCtx, usage, 1_100_000, summary)
 		}),
 		Build: func(context.Context, *durable.Store, durable.Spec) (model.ToolCallingChatModel, map[string]engine.Binding, error) {
 			return &fakeModel{generate: func(context.Context, []*schema.Message) (*schema.Message, error) {
@@ -135,14 +136,16 @@ func TestCompactionProjectionCompletes(t *testing.T) {
 			input.Messages[0].ToolCalls[0].ID != fmt.Sprintf("turn_%d_tool_0", summaries) {
 			return "", fmt.Errorf("unexpected summary prefix: %+v", input)
 		}
+		const summary = "Confirmed facts: first batch completed; continue lookup."
 		if err := input.RecordUsage(
 			summaryCtx,
 			&schema.TokenUsage{PromptTokens: 12, CompletionTokens: 5, TotalTokens: 17},
 			17,
+			summary,
 		); err != nil {
 			return "", err
 		}
-		return "Confirmed facts: first batch completed; continue lookup.", nil
+		return summary, nil
 	})
 	build := func(context.Context, *durable.Store, durable.Spec) (model.ToolCallingChatModel, map[string]engine.Binding, error) {
 		return &fakeModel{
@@ -375,6 +378,7 @@ func TestBilledSummaryPersistsAfterParentCancel(t *testing.T) {
 				summaryCtx,
 				&schema.TokenUsage{PromptTokens: 4, CompletionTokens: 2, TotalTokens: 6},
 				6,
+				"saved summary",
 			); err != nil {
 				return "", err
 			}
@@ -458,10 +462,15 @@ func TestCompactionFailureRetriesWithoutMovingBoundary(t *testing.T) {
 	summaries, models := 0, 0
 	summarizer := summaryFunc(func(summaryCtx context.Context, input engine.SummaryInput) (string, error) {
 		summaries++
+		summary := "Recovered summary"
+		if summaries == 1 {
+			summary = ""
+		}
 		if err := input.RecordUsage(
 			summaryCtx,
 			&schema.TokenUsage{PromptTokens: 4, CompletionTokens: 2, TotalTokens: 6},
 			6,
+			summary,
 		); err != nil {
 			return "", err
 		}
@@ -471,7 +480,7 @@ func TestCompactionFailureRetriesWithoutMovingBoundary(t *testing.T) {
 		if input.PreviousSummary != "" || len(input.Messages) != 4 {
 			return "", fmt.Errorf("failed prefix was lost: %+v", input)
 		}
-		return "Recovered summary", nil
+		return summary, nil
 	})
 	build := func(context.Context, *durable.Store, durable.Spec) (model.ToolCallingChatModel, map[string]engine.Binding, error) {
 		return &fakeModel{generate: func(_ context.Context, input []*schema.Message) (*schema.Message, error) {
@@ -546,6 +555,7 @@ func TestCompactionRecordedUsageSurvivesSummaryError(t *testing.T) {
 			summaryCtx,
 			&schema.TokenUsage{PromptTokens: 4, CompletionTokens: 2, TotalTokens: 6},
 			6,
+			"",
 		); err != nil {
 			return "", err
 		}
@@ -641,10 +651,12 @@ func TestCompactionIncludesFrozenHistory(t *testing.T) {
 		if len(input.Messages) != 2 || input.Messages[0].Content != "old question" {
 			return "", errors.New("history was not included in summary")
 		}
-		return "Previous conversation summary", input.RecordUsage(
+		const summary = "Previous conversation summary"
+		return summary, input.RecordUsage(
 			summaryCtx,
 			&schema.TokenUsage{PromptTokens: 4, CompletionTokens: 2, TotalTokens: 6},
 			6,
+			summary,
 		)
 	})
 	build := func(context.Context, *durable.Store, durable.Spec) (model.ToolCallingChatModel, map[string]engine.Binding, error) {
@@ -763,13 +775,19 @@ func TestCompactionUsageGovernance(t *testing.T) {
 									canceled,
 									summaryUsage,
 									testCase.tokens,
+									"ignored recording error",
 								)
 								return "ignored recording error", nil
+							}
+							validatedSummary := ""
+							if testCase.summaryErr == nil {
+								validatedSummary = "earlier conversation summary"
 							}
 							if usageErr := input.RecordUsage(
 								summaryCtx,
 								summaryUsage,
 								testCase.tokens,
+								validatedSummary,
 							); usageErr != nil {
 								return "", usageErr
 							}
@@ -947,14 +965,13 @@ func TestCompactionMergesPreviousSummaryAndPreservesModelFields(t *testing.T) {
 			input.Messages[0].ToolCalls[0].ID != fmt.Sprintf("turn_%d_tool_0", summaries) {
 			return "", fmt.Errorf("incorrect incremental summary: %+v", input)
 		}
-		return fmt.Sprintf(
-				"summary-%d",
-				summaries,
-			), input.RecordUsage(
-				summaryCtx,
-				&schema.TokenUsage{PromptTokens: 4, CompletionTokens: 2, TotalTokens: 6},
-				6,
-			)
+		summary := fmt.Sprintf("summary-%d", summaries)
+		return summary, input.RecordUsage(
+			summaryCtx,
+			&schema.TokenUsage{PromptTokens: 4, CompletionTokens: 2, TotalTokens: 6},
+			6,
+			summary,
+		)
 	})
 	build := func(context.Context, *durable.Store, durable.Spec) (model.ToolCallingChatModel, map[string]engine.Binding, error) {
 		return &fakeModel{generate: func(_ context.Context, input []*schema.Message) (*schema.Message, error) {

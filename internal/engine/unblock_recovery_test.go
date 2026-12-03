@@ -174,12 +174,14 @@ func TestUnblockResumesWithoutRepeatingCompletedTools(t *testing.T) {
 				second.Summarizer = summaryFunc(
 					func(summaryCtx context.Context, input engine.SummaryInput) (string, error) {
 						summaries++
-						return "confirmed earlier work", input.RecordUsage(
+						const summary = "confirmed earlier work"
+						return summary, input.RecordUsage(
 							summaryCtx,
 							&schema.TokenUsage{
 								PromptTokens: 4, CompletionTokens: 2, TotalTokens: 6,
 							},
 							6,
+							summary,
 						)
 					},
 				)

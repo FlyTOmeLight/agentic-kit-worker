@@ -19,7 +19,10 @@ type Summarizer struct {
 	Credentials CredentialPolicy
 }
 
-var summaryHTTPClient = &http.Client{Timeout: 2 * time.Minute}
+var summaryHTTPClient = &http.Client{
+	Transport: retryAfterTransport{base: http.DefaultTransport},
+	Timeout:   2 * time.Minute,
+}
 
 func (s Summarizer) Summarize(ctx context.Context, input engine.SummaryInput) (string, error) {
 	spec := input.Spec.Model
@@ -67,11 +70,16 @@ func summaryResult(
 	ctx context.Context,
 	response *schema.Message,
 	err error,
-	recordUsage func(context.Context, *schema.TokenUsage, int64) error,
+	recordUsage func(context.Context, *schema.TokenUsage, int64, string) error,
 ) (string, error) {
 	hasUsage := response != nil && response.ResponseMeta != nil && response.ResponseMeta.Usage != nil
 	if !hasUsage {
 		return "", errors.Join(engine.ErrModelUsageUnavailable, err)
+	}
+	var validatedSummary string
+	contentErr := err
+	if contentErr == nil {
+		validatedSummary, contentErr = validateSummary(response)
 	}
 	if recordUsage != nil {
 		usage := response.ResponseMeta.Usage
@@ -79,14 +87,15 @@ func summaryResult(
 		if tokens == 0 {
 			tokens = int64(usage.PromptTokens) + int64(usage.CompletionTokens)
 		}
-		if usageErr := recordUsage(ctx, usage, tokens); usageErr != nil {
+		if usageErr := recordUsage(ctx, usage, tokens, validatedSummary); usageErr != nil {
 			return "", errors.Join(usageErr, err)
 		}
 	}
-	if err != nil {
-		return "", err
-	}
-	if response == nil || response.Role != schema.Assistant || strings.TrimSpace(response.Content) == "" ||
+	return validatedSummary, contentErr
+}
+
+func validateSummary(response *schema.Message) (string, error) {
+	if response.Role != schema.Assistant || strings.TrimSpace(response.Content) == "" ||
 		len(response.ToolCalls) != 0 {
 		return "", errors.New("summarizer returned no usable summary")
 	}

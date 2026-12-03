@@ -542,6 +542,10 @@ func (s *execution) prepareModelInput(
 			return nil, nil, 0, err
 		}
 		result, err = buildWithSkillFallback(in, skillHint)
+	} else if !needsCompression(result, err) && s.state.SummaryProgress != nil {
+		// Clear stale summary progress when input no longer needs compression
+		// (e.g., takeover after CompactRun committed before the next SaveState).
+		s.state.SummaryProgress = nil
 	}
 	if needsCompression(result, err) {
 		in.AllowDropCurrentRounds = true

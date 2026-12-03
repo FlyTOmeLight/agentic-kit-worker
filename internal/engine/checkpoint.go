@@ -30,11 +30,20 @@ type UsageAnchor struct {
 	EstimatedInputTokens int64 `json:"estimatedInputTokens"`
 }
 
+type SummaryProgress struct {
+	InputDigest       string `json:"inputDigest"`
+	Summary           string `json:"summary"`
+	Consumed          int    `json:"consumed"`
+	RemainingFragment string `json:"remainingFragment,omitempty"`
+}
+
 type State struct {
 	ArtifactFiles []contextbuilder.FileIndexEntry `json:"artifactFiles,omitempty"`
 
 	UsageAnchor                *UsageAnchor       `json:"usageAnchor,omitempty"`
 	SummaryConsecutiveFailures int                `json:"summaryConsecutiveFailures,omitempty"`
+	SummaryProgress            *SummaryProgress   `json:"summaryProgress,omitempty"`
+	ModelRetryNotBefore        *time.Time         `json:"modelRetryNotBefore,omitempty"`
 	CompactedInteractionPins   []compactedPin     `json:"compactedInteractionPins,omitempty"`
 	CompactedSkillPin          *compactedSkillPin `json:"compactedSkillPin,omitempty"`
 	Version                    int                `json:"version"`
@@ -62,6 +71,8 @@ type execution struct {
 	pending                  *durable.Boundary
 	pendingSpawn             *durable.ChildSpawnRequest
 	retry                    bool
+	retryDelay               time.Duration
+	modelRetry               ModelRetryPolicy
 	toolError                error
 	summarizer               Summarizer
 	skillReader              SkillReader

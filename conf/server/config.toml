@@ -29,6 +29,12 @@ Poll = "${env:WORKER_POLL:1s}"
 StreamFirstChunkTimeout = "${env:WORKER_STREAM_FIRST_CHUNK_TIMEOUT:5m}"
 StreamIdleTimeout = "${env:WORKER_STREAM_IDLE_TIMEOUT:2m}"
 
+[ModelRetry]
+Enabled = "${env:WORKER_MODEL_RETRY_ENABLED:true}"
+MaxRetries = "${env:WORKER_MODEL_RETRY_MAX_RETRIES:3}"
+BaseDelay = "${env:WORKER_MODEL_RETRY_BASE_DELAY:1s}"
+MaxDelay = "${env:WORKER_MODEL_RETRY_MAX_DELAY:30s}"
+
 # Optional allowlist restricting which environment variables Agent model apiKeyEnv
 # and HTTP/MCP tool tokenEnv may read. Reserved platform credentials (DATABASE_URL,
 # SANDBOX_CENTER_TOKEN, Evaluator.TokenEnv, etc.) are always denied for Agent configs.

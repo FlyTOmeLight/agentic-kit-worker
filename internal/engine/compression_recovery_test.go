@@ -220,11 +220,12 @@ func TestRollingCompactionPreservesInputsAndPromotesSession(t *testing.T) {
 			if rejectedChunkBytes > 0 && retryChunkBytes == 0 {
 				retryChunkBytes = len(payload)
 			}
-			if err := chargeSummary(summaryCtx, request); err != nil {
+			next := fmt.Sprintf("rolling summary %d", summaryCalls+1)
+			if err := chargeSummary(summaryCtx, request, next); err != nil {
 				return "", err
 			}
 			summaryCalls++
-			summary = fmt.Sprintf("rolling summary %d", summaryCalls)
+			summary = next
 			return summary, nil
 		}),
 		Build: func(context.Context, *durable.Store, durable.Spec) (model.ToolCallingChatModel, map[string]engine.Binding, error) {
@@ -377,7 +378,7 @@ func TestSummaryBreakerSurvivesTakeoverAndDropsRounds(t *testing.T) {
 		CompactionMaxBytes: 1,
 		Summarizer: summaryFunc(func(summaryCtx context.Context, request engine.SummaryInput) (string, error) {
 			summaryCalls++
-			if err := chargeSummary(summaryCtx, request); err != nil {
+			if err := chargeSummary(summaryCtx, request, ""); err != nil {
 				return "", err
 			}
 			return "", errors.New("summary lacks confirmed facts")
@@ -566,8 +567,13 @@ func TestReadStepResultPaginatesStoredUTF8(t *testing.T) {
 	}
 }
 
-func chargeSummary(ctx context.Context, request engine.SummaryInput) error {
-	return request.RecordUsage(ctx, &schema.TokenUsage{PromptTokens: 4, CompletionTokens: 2, TotalTokens: 6}, 6)
+func chargeSummary(ctx context.Context, request engine.SummaryInput, validatedSummary string) error {
+	return request.RecordUsage(
+		ctx,
+		&schema.TokenUsage{PromptTokens: 4, CompletionTokens: 2, TotalTokens: 6},
+		6,
+		validatedSummary,
+	)
 }
 
 func containsMessage(messages []*schema.Message, content string) bool {

@@ -7,9 +7,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"os"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -62,11 +64,96 @@ func NewBuilder(opts BuilderOptions) *Builder {
 	syncTransport := http.DefaultTransport.(*http.Transport).Clone()
 	syncTransport.ResponseHeaderTimeout = headerTimeout
 	return &Builder{
-		credentials:        opts.Credentials,
-		browserEnabled:     opts.BrowserEnabled,
-		streamingClient:    &http.Client{Transport: streamTransport},
-		nonStreamingClient: &http.Client{Transport: syncTransport, Timeout: max(15*time.Minute, headerTimeout)},
+		credentials:     opts.Credentials,
+		browserEnabled:  opts.BrowserEnabled,
+		streamingClient: &http.Client{Transport: retryAfterTransport{base: streamTransport}},
+		nonStreamingClient: &http.Client{
+			Transport: retryAfterTransport{base: syncTransport},
+			Timeout:   max(15*time.Minute, headerTimeout),
+		},
 	}
+}
+
+type retryAfterTransport struct {
+	base http.RoundTripper
+}
+
+func (t retryAfterTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	first := engine.ObserveHTTPAttempt(req.Context())
+	resp, err := t.base.RoundTrip(req)
+	if resp != nil {
+		engine.ObserveHTTPStatus(req.Context(), resp.StatusCode)
+		if first && err == nil && resp.StatusCode == http.StatusTooManyRequests {
+			engine.ObserveRetryAfter(req.Context(), parseRetryAfter(resp.Header, time.Now()))
+			body, unsafe := inspect429Body(resp)
+			engine.ObserveHTTP429Body(req.Context(), body, resp.Header.Get("Content-Type"), unsafe)
+		}
+	}
+	return resp, err
+}
+
+const maxInspected429Body = 64 * 1024
+
+// inspect429Body preserves the bytes, read error and Close seen by the SDK.
+func inspect429Body(resp *http.Response) ([]byte, bool) {
+	original := resp.Body
+	if original == nil {
+		return nil, true
+	}
+	body, err := io.ReadAll(io.LimitReader(original, maxInspected429Body+1))
+	var replay io.Reader = bytes.NewReader(body)
+	unsafe := err != nil || len(body) > maxInspected429Body
+	switch {
+	case err != nil:
+		replay = io.MultiReader(replay, &replayedBodyError{err: err}, original)
+	case unsafe:
+		replay = io.MultiReader(replay, original)
+	}
+	resp.Body = struct {
+		io.Reader
+		io.Closer
+	}{Reader: replay, Closer: original}
+	return body, unsafe
+}
+
+type replayedBodyError struct{ err error }
+
+func (r *replayedBodyError) Read([]byte) (int, error) {
+	if r.err == nil {
+		return 0, io.EOF
+	}
+	err := r.err
+	r.err = nil
+	return 0, err
+}
+
+func (t retryAfterTransport) CloseIdleConnections() {
+	if closer, ok := t.base.(interface{ CloseIdleConnections() }); ok {
+		closer.CloseIdleConnections()
+	}
+}
+
+func parseRetryAfter(header http.Header, now time.Time) time.Duration {
+	ms := strings.TrimSpace(header.Get("Retry-After-Ms"))
+	if n, err := strconv.ParseUint(ms, 10, 64); err == nil && n > 0 && n <= math.MaxInt64/uint64(time.Millisecond) {
+		return time.Duration(n) * time.Millisecond
+	}
+	value := strings.TrimSpace(header.Get("Retry-After"))
+	if n, err := strconv.ParseUint(value, 10, 64); err == nil && n <= math.MaxInt64/uint64(time.Second) {
+		return time.Duration(n) * time.Second
+	}
+	date, err := http.ParseTime(value)
+	if err != nil {
+		return 0
+	}
+	base := now
+	if serverDate, dateErr := http.ParseTime(strings.TrimSpace(header.Get("Date"))); dateErr == nil {
+		base = serverDate
+	}
+	if date.After(base.Add(time.Duration(math.MaxInt64))) {
+		return 0
+	}
+	return max(0, date.Sub(base))
 }
 
 var defaultBuilder = NewBuilder(BuilderOptions{})

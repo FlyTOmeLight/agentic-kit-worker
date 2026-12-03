@@ -41,6 +41,10 @@ func TestFrameworkConfig(t *testing.T) {
 	t.Setenv("WORKER_POLL", "20ms")
 	t.Setenv("WORKER_STREAM_FIRST_CHUNK_TIMEOUT", "6m")
 	t.Setenv("WORKER_STREAM_IDLE_TIMEOUT", "3m")
+	t.Setenv("WORKER_MODEL_RETRY_ENABLED", "false")
+	t.Setenv("WORKER_MODEL_RETRY_MAX_RETRIES", "0")
+	t.Setenv("WORKER_MODEL_RETRY_BASE_DELAY", "20ms")
+	t.Setenv("WORKER_MODEL_RETRY_MAX_DELAY", "1m")
 	t.Setenv("COMPACTION_MAX_INPUT_BYTES", "32768")
 	path := filepath.Join("..", "..", "conf", "server", "config.toml")
 	cfg, err := decodeConfig(t, path)
@@ -65,6 +69,67 @@ func TestFrameworkConfig(t *testing.T) {
 	}
 	if cfg.ControlPlane.BaseURL != "" || cfg.ControlPlane.TokenEnv != "AGENTIC_API_TOKEN" {
 		t.Fatalf("ControlPlane defaults unexpected: %+v", cfg.ControlPlane)
+	}
+	if cfg.ModelRetry.Enabled == nil || *cfg.ModelRetry.Enabled ||
+		cfg.ModelRetry.MaxRetries == nil || *cfg.ModelRetry.MaxRetries != 0 ||
+		cfg.ModelRetry.BaseDelay != 20*time.Millisecond || cfg.ModelRetry.MaxDelay != time.Minute {
+		t.Fatalf("ModelRetry configuration not decoded: %+v", cfg.ModelRetry)
+	}
+}
+
+func TestModelRetryConfiguration(t *testing.T) {
+	const base = `AppName = "worker-test"
+AppCode = 101
+RunMode = "test"
+[HTTPServer]
+Listen = "127.0.0.1:0"
+[DB]
+Driver = "PostgreSQL"
+DSN = "postgres://localhost/db"
+[Worker]
+Concurrency = 1
+Lease = "30s"
+Poll = "1s"
+`
+	for _, tc := range []struct {
+		name, fields, wantErr string
+		enabled               bool
+		retries               int
+	}{
+		{name: "omitted", enabled: true, retries: 3},
+		{name: "explicit false", fields: "Enabled = false", retries: 3},
+		{name: "explicit zero", fields: "MaxRetries = 0", enabled: true},
+		{name: "zero durations default", fields: "BaseDelay = 0\nMaxDelay = 0", enabled: true, retries: 3},
+		{name: "negative retries", fields: "MaxRetries = -1", wantErr: "ModelRetry.MaxRetries"},
+		{name: "negative base", fields: "BaseDelay = \"-1s\"", wantErr: "ModelRetry.BaseDelay"},
+		{name: "negative max", fields: "MaxDelay = \"-1s\"", wantErr: "ModelRetry.MaxDelay"},
+		{name: "integer base in nanoseconds", fields: "BaseDelay = 1", wantErr: "ModelRetry.BaseDelay"},
+		{name: "integer max in nanoseconds", fields: "MaxDelay = 1", wantErr: "ModelRetry.MaxDelay"},
+		{name: "base exceeds max", fields: "BaseDelay = \"2s\"\nMaxDelay = \"1s\"", wantErr: "ModelRetry.BaseDelay"},
+		{name: "default base exceeds max", fields: "MaxDelay = \"500ms\"", wantErr: "ModelRetry.BaseDelay"},
+		{name: "base exceeds default max", fields: "BaseDelay = \"31s\"", wantErr: "ModelRetry.BaseDelay"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			raw := base
+			if tc.fields != "" {
+				raw += "\n[ModelRetry]\n" + tc.fields + "\n"
+			}
+			cfg, err := decodeConfig(t, writeConfig(t, raw))
+			if tc.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+					t.Fatalf("want %s validation error, got %v", tc.wantErr, err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			policy, err := cfg.ModelRetry.Policy()
+			if err != nil || policy.Enabled != tc.enabled || policy.MaxRetries != tc.retries ||
+				policy.BaseDelay != time.Second || policy.MaxDelay != 30*time.Second {
+				t.Fatalf("policy=%+v err=%v", policy, err)
+			}
+		})
 	}
 }
 

@@ -68,6 +68,7 @@ type Engine struct {
 	Store                   *durable.Store
 	Build                   Build
 	Summarizer              Summarizer
+	ModelRetry              ModelRetryPolicy
 	SkillReader             SkillReader
 	CompactionMaxBytes      int
 	StreamFirstChunkTimeout time.Duration
@@ -164,6 +165,7 @@ func (e *Engine) execute(
 		summarizer: e.Summarizer, skillReader: e.SkillReader, compactionMaxBytes: e.CompactionMaxBytes,
 		streamFirstChunkTimeout: e.StreamFirstChunkTimeout,
 		streamIdleTimeout:       e.StreamIdleTimeout,
+		modelRetry:              e.ModelRetry,
 		newDeltaPublisher:       e.NewDeltaPublisher,
 	}
 	snapshot, err := decodeSnapshot(run)
@@ -409,7 +411,11 @@ func (e *Engine) execute(
 		))
 	}
 	if s.retry {
-		return e.Store.Retry(ctx, run.Lease(), s.encode(), err.Error(), time.Second*time.Duration(run.Attempt))
+		delay := s.retryDelay
+		if delay <= 0 {
+			delay = time.Second * time.Duration(run.Attempt)
+		}
+		return e.Store.Retry(ctx, run.Lease(), s.encode(), err.Error(), delay)
 	}
 	return s.fail(ctx, err)
 }

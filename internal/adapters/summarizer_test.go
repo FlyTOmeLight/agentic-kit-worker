@@ -236,18 +236,27 @@ func TestSummarizerUsesIndependentModelWithoutTools(t *testing.T) {
 				},
 			}
 			recorded, usageCalls := int64(0), 0
+			var recordedSummary string
 			summary, err := (Summarizer{}).Summarize(context.Background(), engine.SummaryInput{
 				Spec:            spec,
 				PreviousSummary: "previous facts",
 				Messages:        []durable.Message{{Role: "user", Content: "new fact"}},
-				RecordUsage: func(_ context.Context, _ *schema.TokenUsage, tokens int64) error {
+				RecordUsage: func(_ context.Context, _ *schema.TokenUsage, tokens int64, validated string) error {
 					recorded = tokens
 					usageCalls++
+					recordedSummary = validated
 					return nil
 				},
 			})
 			if recorded != 42 || usageCalls != 1 {
 				t.Fatalf("usage=%d calls=%d", recorded, usageCalls)
+			}
+			if recordedSummary != summary || (testCase.wantError && recordedSummary != "") {
+				t.Fatalf(
+					"validated summary passed to accounting=%q, returned summary=%q",
+					recordedSummary,
+					summary,
+				)
 			}
 			if (err != nil) != testCase.wantError || (!testCase.wantError && summary == "") ||
 				requests != 1 || *spec.Model.MaxTokens != 8192 {
@@ -311,7 +320,7 @@ func TestSummarizerHTTPUsage(t *testing.T) {
 				Spec: durable.Spec{
 					Model: durable.ModelSpec{Name: "summary-model", BaseURL: server.URL},
 				},
-				RecordUsage: func(_ context.Context, _ *schema.TokenUsage, value int64) error {
+				RecordUsage: func(_ context.Context, _ *schema.TokenUsage, value int64, _ string) error {
 					calls++
 					tokens = value
 					return testCase.recordErr
@@ -350,10 +359,13 @@ func TestSummaryResultRecordsUsageAlongsideError(t *testing.T) {
 				context.Background(),
 				testCase.response,
 				modelErr,
-				func(_ context.Context, _ *schema.TokenUsage, tokens int64) error {
+				func(_ context.Context, _ *schema.TokenUsage, tokens int64, validated string) error {
 					calls++
 					if tokens != 17 {
 						t.Errorf("tokens=%d, want 17", tokens)
+					}
+					if validated != "" {
+						t.Errorf("failed response advanced progress: %q", validated)
 					}
 					return testCase.recordErr
 				},

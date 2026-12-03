@@ -428,9 +428,10 @@ func TestSkillCompactionCarriesPinAndToolCap128(t *testing.T) {
 		CompactionMaxBytes: 2400,
 		Summarizer: summaryFunc(func(summaryCtx context.Context, input engine.SummaryInput) (string, error) {
 			summaries++
-			return "compacted summary", input.RecordUsage(summaryCtx, &schema.TokenUsage{
+			const summary = "compacted summary"
+			return summary, input.RecordUsage(summaryCtx, &schema.TokenUsage{
 				PromptTokens: 10, CompletionTokens: 5, TotalTokens: 15,
-			}, 15)
+			}, 15, summary)
 		}),
 		Build: func(context.Context, *durable.Store, durable.Spec) (model.ToolCallingChatModel, map[string]engine.Binding, error) {
 			return &fakeModel{

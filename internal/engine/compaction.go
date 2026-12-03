@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"net/http"
 	"sort"
 	"strings"
 	"time"
@@ -21,7 +22,7 @@ type SummaryInput struct {
 	PreviousSummary string
 	Messages        []durable.Message
 	MaxOutputTokens int
-	RecordUsage     func(context.Context, *schema.TokenUsage, int64) error
+	RecordUsage     func(ctx context.Context, usage *schema.TokenUsage, tokens int64, validatedSummary string) error
 }
 
 var ErrModelUsageUnavailable = errors.New("model token usage unavailable")
@@ -148,6 +149,7 @@ func (s *execution) compactContext(
 	if err := s.store.CompactRun(persistCtx, s.run.Lease(), summary, firstKept); err != nil {
 		return projection, err
 	}
+	s.state.SummaryProgress = nil
 	s.run.CompactedSummary, s.run.FirstKeptSeq = summary, firstKept
 	return durable.ContextProjection{Summary: summary, FirstKeptSeq: firstKept, Messages: rows[cut:]}, nil
 }
@@ -242,10 +244,6 @@ func (s *execution) summarizeChunks(
 	}
 	request := SummaryInput{Spec: s.run.Spec, MaxOutputTokens: maxOutput}
 	request.Spec.Query = capRunes(request.Spec.Query, 8000)
-	records := make([]summaryRecord, len(messages))
-	for i, message := range messages {
-		records[i].message = message
-	}
 	// Leave one fifth of the window for the summary instructions and
 	// message framing, with a minimum allowance for the fixed prompt.
 	chunkLimit := limit
@@ -255,19 +253,49 @@ func (s *execution) summarizeChunks(
 	if chunkLimit.bytes > 0 {
 		chunkLimit.bytes -= max(1024, chunkLimit.bytes/5)
 	}
+	request.PreviousSummary = previous
+	input, err := json.Marshal(struct {
+		Previous string
+		Messages []durable.Message
+	}{Previous: previous, Messages: messages})
+	if err != nil {
+		return "", err
+	}
+	digest := durable.Hash(input)
+	consumed := 0
+	fragment := ""
+	if progress := s.state.SummaryProgress; progress != nil {
+		if progress.InputDigest == digest && progress.Summary != "" &&
+			progress.Consumed >= 0 && progress.Consumed <= len(messages) &&
+			(progress.RemainingFragment == "" || progress.Consumed < len(messages)) {
+			if progress.Consumed == len(messages) {
+				return progress.Summary, nil
+			}
+			request.PreviousSummary = progress.Summary
+			consumed, fragment = progress.Consumed, progress.RemainingFragment
+		} else {
+			s.state.SummaryProgress = nil
+		}
+	}
 	if (limit.tokens > 0 && chunkLimit.tokens <= 0) || (limit.bytes > 0 && chunkLimit.bytes <= 0) {
 		return "", &summaryFailure{
 			error: errors.New("summary input window cannot fit the summary instructions"),
 		}
 	}
-	request.PreviousSummary = previous
-	if len(records) == 0 {
+	if len(messages) == 0 {
 		// A frozen base summary can itself need compression.
 		if _, _, err := summaryChunk(counter, chunkLimit, request, nil); err != nil {
 			return "", &summaryFailure{error: err}
 		}
-		result, _, err := s.summarizeChunk(ctx, request, 1)
+		result, _, err := s.summarizeChunk(ctx, request, 1, SummaryProgress{InputDigest: digest})
 		return result, err
+	}
+	records := make([]summaryRecord, len(messages)-consumed)
+	for i, message := range messages[consumed:] {
+		records[i].message = message
+	}
+	if fragment != "" {
+		records[0] = newSummaryFragment(records[0].message, fragment)
 	}
 	attempt := 1
 	for len(records) > 0 {
@@ -276,7 +304,11 @@ func (s *execution) summarizeChunks(
 			return "", &summaryFailure{error: err}
 		}
 		request.Messages = chunk
-		next, rejected, err := s.summarizeChunk(ctx, request, attempt)
+		nextProgress := SummaryProgress{InputDigest: digest, Consumed: len(messages) - len(rest)}
+		if len(rest) > 0 {
+			nextProgress.RemainingFragment = rest[0].fragment
+		}
+		next, rejected, err := s.summarizeChunk(ctx, request, attempt, nextProgress)
 		if rejected && attempt < 3 {
 			attempt++
 			chunkLimit = chunkLimit.divide(2)
@@ -294,6 +326,15 @@ func (s *execution) summarizeChunks(
 type summaryRecord struct {
 	message  durable.Message
 	fragment string
+}
+
+func newSummaryFragment(message durable.Message, fragment string) summaryRecord {
+	return summaryRecord{
+		message: durable.Message{
+			Role: message.Role, ToolCallID: message.ToolCallID, Content: summaryFragmentPrefix + fragment,
+		},
+		fragment: fragment,
+	}
 }
 
 func summaryChunk(
@@ -327,8 +368,7 @@ func summaryChunk(
 			}
 			rest := records[1:]
 			if tail != "" {
-				part.Content = summaryFragmentPrefix + tail
-				rest = append([]summaryRecord{{message: part, fragment: tail}}, rest...)
+				rest = append([]summaryRecord{newSummaryFragment(message, tail)}, rest...)
 			}
 			return []durable.Message{head}, rest, nil
 		}
@@ -367,8 +407,12 @@ func (s *execution) summarizeChunk(
 	ctx context.Context,
 	request SummaryInput,
 	overflowAttempt int,
+	nextProgress SummaryProgress,
 ) (string, bool, error) {
 	if err := s.checkPricing(ctx); err != nil {
+		return "", false, err
+	}
+	if err := s.waitRetryNotBefore(ctx); err != nil {
 		return "", false, err
 	}
 	if err := s.store.CheckUsageBudget(ctx, s.run.Lease()); err != nil {
@@ -380,7 +424,7 @@ func (s *execution) summarizeChunk(
 		return "", false, err
 	}
 	var usageErr error
-	request.RecordUsage = func(usageCtx context.Context, usage *schema.TokenUsage, tokens int64) error {
+	request.RecordUsage = func(usageCtx context.Context, usage *schema.TokenUsage, tokens int64, validatedSummary string) error {
 		if usage == nil || s.state.InflightModel == nil {
 			usageErr = ErrModelUsageUnavailable
 			return usageErr
@@ -393,6 +437,11 @@ func (s *execution) summarizeChunk(
 		call := s.state.SummaryCalls
 		s.state.SummaryCalls++
 		s.state.InflightModel = nil
+		if validatedSummary != "" {
+			progress := nextProgress
+			progress.Summary = validatedSummary
+			s.state.SummaryProgress = &progress
+		}
 		usageErr = s.store.RecordUsageWithCost(
 			usageCtx,
 			s.run.Lease(),
@@ -409,9 +458,42 @@ func (s *execution) summarizeChunk(
 		usageErr = costErr
 		return usageErr
 	}
-	summaryCtx, cancel := context.WithTimeout(ctx, 2*time.Minute)
-	summary, err := s.summarizer.Summarize(summaryCtx, request)
-	cancel()
+	var summary string
+	var err error
+	var observed *modelAttempt
+	for transientRetry := 0; ; transientRetry++ {
+		usageErr = nil
+		summaryCtx, cancel := context.WithTimeout(ctx, 2*time.Minute)
+		var callCtx context.Context
+		callCtx, observed = observeModelAttempt(summaryCtx)
+		summary, err = s.summarizer.Summarize(callCtx, request)
+		callCtxErr := summaryCtx.Err()
+		cancel()
+		if usageErr != nil || s.state.InflightModel == nil {
+			break
+		}
+		reason := s.modelRetry.classify(
+			ctx,
+			err,
+			callCtxErr,
+			summary != "",
+			false,
+			false,
+			observed,
+		)
+		if reason == ZeroConsumptionNone {
+			break
+		}
+		if retryErr := s.retryModel(
+			ctx,
+			transientRetry,
+			reason,
+			time.Duration(observed.retryAfter.Load()),
+			err,
+		); retryErr != nil {
+			return "", false, retryErr
+		}
+	}
 	if usageErr != nil {
 		return "", false, usageErr
 	}
@@ -419,7 +501,7 @@ func (s *execution) summarizeChunk(
 		if ctx.Err() != nil {
 			return "", false, ctx.Err()
 		}
-		if !isContextOverflowError(err) {
+		if !observed.allowsHTTPRejection(http.StatusBadRequest) || !isContextOverflowError(err) {
 			return "", false, errors.Join(ErrModelUsageUnavailable, err)
 		}
 		marker := s.state.InflightModel

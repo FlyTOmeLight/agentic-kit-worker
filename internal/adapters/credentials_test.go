@@ -136,7 +136,14 @@ func TestBuilderDeniesBoundFilesystemTokenEnv(t *testing.T) {
 
 func TestBuilderHeaderTimeoutFollowsFirstChunkTimeout(t *testing.T) {
 	b := NewBuilder(BuilderOptions{StreamFirstChunkTimeout: 8 * time.Minute})
-	transport := b.streamingClient.Transport.(*http.Transport)
+	observed, ok := b.streamingClient.Transport.(retryAfterTransport)
+	if !ok {
+		t.Fatalf("streaming transport does not observe Retry-After: %T", b.streamingClient.Transport)
+	}
+	transport, ok := observed.base.(*http.Transport)
+	if !ok {
+		t.Fatalf("unexpected underlying streaming transport: %T", observed.base)
+	}
 	if transport.ResponseHeaderTimeout != 8*time.Minute {
 		t.Fatalf("ResponseHeaderTimeout=%v want 8m", transport.ResponseHeaderTimeout)
 	}

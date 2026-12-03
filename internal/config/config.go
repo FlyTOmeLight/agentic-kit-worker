@@ -11,6 +11,8 @@ import (
 	"github.com/FlyTOmeLight/server-go/db"
 	frameworkredis "github.com/FlyTOmeLight/server-go/redis"
 	"github.com/jackc/pgx/v5"
+
+	"github.com/FlyTOmeLight/agentic-kit-worker/internal/engine"
 )
 
 type Config struct {
@@ -24,6 +26,7 @@ type Config struct {
 	Evaluator    EvaluatorConfig
 	Pricing      PricingConfig
 	Compaction   CompactionConfig
+	ModelRetry   ModelRetryConfig
 	HTTPServer   conf.HTTPServerConfig
 }
 
@@ -45,6 +48,42 @@ func (c PricingConfig) Validate() error {
 
 type CompactionConfig struct {
 	MaxInputBytes int
+}
+
+type ModelRetryConfig struct {
+	Enabled    *bool
+	MaxRetries *int
+	BaseDelay  time.Duration
+	MaxDelay   time.Duration
+}
+
+func (c ModelRetryConfig) Policy() (engine.ModelRetryPolicy, error) {
+	policy := engine.DefaultModelRetryPolicy()
+	if c.Enabled != nil {
+		policy.Enabled = *c.Enabled
+	}
+	if c.MaxRetries != nil {
+		if *c.MaxRetries < 0 {
+			return policy, errors.New("ModelRetry.MaxRetries must not be negative")
+		}
+		policy.MaxRetries = *c.MaxRetries
+	}
+	if c.BaseDelay != 0 {
+		if c.BaseDelay < time.Millisecond {
+			return policy, errors.New("ModelRetry.BaseDelay must be at least 1ms")
+		}
+		policy.BaseDelay = c.BaseDelay
+	}
+	if c.MaxDelay != 0 {
+		if c.MaxDelay < time.Millisecond {
+			return policy, errors.New("ModelRetry.MaxDelay must be at least 1ms")
+		}
+		policy.MaxDelay = c.MaxDelay
+	}
+	if policy.BaseDelay > policy.MaxDelay {
+		return policy, errors.New("ModelRetry.BaseDelay must not exceed ModelRetry.MaxDelay")
+	}
+	return policy, nil
 }
 
 type BrowserConfig struct {
@@ -131,6 +170,9 @@ func (cfg Config) Validate() error {
 	}
 	if cfg.Compaction.MaxInputBytes < 0 {
 		return errors.New("Compaction.MaxInputBytes must not be negative")
+	}
+	if _, err := cfg.ModelRetry.Policy(); err != nil {
+		return err
 	}
 	if err := cfg.Pricing.Validate(); err != nil {
 		return err
