@@ -53,6 +53,8 @@ Worker 在 `boundaryModel` 中用 API 的 `context-v4` 统一构建每次模型�
 
 Worker 按 Run 快照的 `toolsets` 挂载工具。`filesystem` 提供工作区文件和 Shell 工具，`browser` 提供 9 个受限浏览器工具并要求 `Sandbox` 绑定。`browser` 可单独使用。两者同时配置时共用一个沙箱租约。静态子 Agent 使用自己的冻结工具集和浏览器策略，`selfDelegate` 继承父 Run 的冻结配置。
 
+`Sandbox` 的 `glob` 和 `grep` 只检索绑定的工作区，优先使用 `rg`，镜像缺少 `rg` 时使用 Python 3，其中 `grep` 采用标准库 `re`。单次最多返回 200 个路径或 100 条内容匹配，结果 JSON 上限为 384 KiB。
+
 浏览器导航先按冻结策略校验 URL。Sandbox Center 返回未知结果及操作编号后，Worker 查询一次同租约的原操作回执。直返和恢复的回执均校验操作身份及终态，无法确认时暂停等待人工复核。失败回执只有同时显式标记 `sideEffect: false` 和 `correctable: true` 才会反馈给模型自纠。副作用未知或已发生时暂停等待人工复核。`browser_screenshot` 从 Guard 回执登记工作区 `.browser-screenshots/` 内的 PNG。步骤结果、Tool 消息中的文件元数据和 Run 状态在同一事务提交，接管重放直接读取已提交的结果。
 
 ### 升级边界

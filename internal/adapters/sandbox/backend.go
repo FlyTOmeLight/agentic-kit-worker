@@ -731,11 +731,33 @@ func (b *Backend) LsInfo(ctx context.Context, r *filesystem.LsInfoRequest) ([]fi
 }
 
 func (b *Backend) GlobInfo(ctx context.Context, r *filesystem.GlobInfoRequest) ([]filesystem.FileInfo, error) {
-	return nil, invalid("sandbox glob is not supported")
+	if r == nil || !validSearchGlob(r.Pattern) {
+		return nil, invalid("glob requires a valid relative pattern without '..' segments")
+	}
+	return search[filesystem.FileInfo](ctx, b, "glob", searchRequest{Path: r.Path, Glob: r.Pattern})
 }
 
 func (b *Backend) GrepRaw(ctx context.Context, r *filesystem.GrepRequest) ([]filesystem.GrepMatch, error) {
-	return nil, invalid("sandbox grep is not supported")
+	if r == nil || r.Pattern == "" || strings.ContainsRune(r.Pattern, 0) {
+		return nil, invalid("grep requires a non-empty pattern without NUL bytes")
+	}
+	if r.Glob != "" && (!validSearchGlob(r.Glob) || strings.HasPrefix(r.Glob, "!")) {
+		return nil, invalid("grep requires a valid relative glob without negation or '..' segments")
+	}
+	fileType := strings.TrimPrefix(r.FileType, ".")
+	if r.FileType != "" && !searchFileType.MatchString(fileType) {
+		return nil, invalid("invalid grep file type")
+	}
+	return search[filesystem.GrepMatch](ctx, b, "grep", searchRequest{
+		Path:       r.Path,
+		Pattern:    r.Pattern,
+		Glob:       r.Glob,
+		Suffix:     searchSuffix(fileType),
+		IgnoreCase: r.CaseInsensitive,
+		Multiline:  r.EnableMultiline,
+		Before:     max(0, r.BeforeLines),
+		After:      max(0, r.AfterLines),
+	})
 }
 
 // Ready reports whether the acquired sandbox is still active.
