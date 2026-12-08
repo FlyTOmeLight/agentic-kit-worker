@@ -19,6 +19,11 @@ applicationConfig: |
   AdminListen = "${env:ADMIN_LISTEN_ADDR:}"
   MetricsEnable = "${env:METRICS_ENABLE:false}"
 
+  # 可选的模型 token 指标标签配置。AllowedModels 为空时使用 MaxModels。
+  # [Metrics]
+  # AllowedModels = ["gpt-4.1", "provider/model-v2"]
+  # MaxModels = 64
+
   [Telemetry]
   Enabled = "${env:TELEMETRY_ENABLED:false}"
   ServiceName = "${env:TELEMETRY_SERVICE_NAME:agentic-kit-worker}"

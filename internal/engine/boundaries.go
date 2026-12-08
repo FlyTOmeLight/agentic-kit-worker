@@ -542,6 +542,7 @@ func (m *boundaryModel) complete(ctx context.Context, msg *schema.Message, callE
 		s.state = previousState
 		return nil, err
 	}
+	s.observeModelTokens(ctx, "model", usage)
 	if costErr != nil {
 		return nil, errors.Join(costErr, callErr)
 	}

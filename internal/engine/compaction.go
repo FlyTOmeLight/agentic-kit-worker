@@ -471,6 +471,7 @@ func (s *execution) summarizeChunk(
 			s.state = previousState
 			return usageErr
 		}
+		s.observeModelTokens(ctx, "summary", usage)
 		usageErr = costErr
 		return usageErr
 	}

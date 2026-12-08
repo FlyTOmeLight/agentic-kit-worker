@@ -2,6 +2,7 @@ package config
 
 import (
 	"errors"
+	"fmt"
 	"net"
 	"strconv"
 	"strings"
@@ -29,8 +30,34 @@ type Config struct {
 	Pricing      PricingConfig
 	Compaction   CompactionConfig
 	ModelRetry   ModelRetryConfig
+	Metrics      MetricsConfig
 	HTTPServer   conf.HTTPServerConfig
 	Telemetry    telemetry.Config
+}
+
+type MetricsConfig struct {
+	AllowedModels []string
+	MaxModels     int
+}
+
+func (c MetricsConfig) Policy() (engine.ModelMetricsPolicy, error) {
+	if c.MaxModels < 0 || c.MaxModels > engine.MaxAllowedTrackedModels {
+		return engine.ModelMetricsPolicy{}, fmt.Errorf(
+			"Metrics.MaxModels must be between 0 and %d",
+			engine.MaxAllowedTrackedModels,
+		)
+	}
+	policy := engine.ModelMetricsPolicy{MaxModels: c.MaxModels}
+	for _, raw := range c.AllowedModels {
+		label, ok := engine.NormalizeModelMetricLabel(raw)
+		if !ok {
+			return engine.ModelMetricsPolicy{}, errors.New(
+				"Metrics.AllowedModels entries must be valid model labels (1–128 ASCII letters, digits or ._:/@-, excluding other and unknown)",
+			)
+		}
+		policy.AllowedModels = append(policy.AllowedModels, label)
+	}
+	return policy, nil
 }
 
 type AttachmentsConfig struct {
@@ -218,6 +245,9 @@ func (cfg Config) Validate() error {
 		return errors.New("Compaction.MaxInputBytes must not be negative")
 	}
 	if _, err := cfg.ModelRetry.Policy(); err != nil {
+		return err
+	}
+	if _, err := cfg.Metrics.Policy(); err != nil {
 		return err
 	}
 	if err := cfg.Pricing.Validate(); err != nil {

@@ -3,6 +3,7 @@ package config
 import (
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -199,6 +200,65 @@ Poll = "1s"
 			policy, err := cfg.ModelRetry.Policy()
 			if err != nil || policy.Enabled != tc.enabled || policy.MaxRetries != tc.retries ||
 				policy.BaseDelay != time.Second || policy.MaxDelay != 30*time.Second {
+				t.Fatalf("policy=%+v err=%v", policy, err)
+			}
+		})
+	}
+}
+
+func TestMetricsConfiguration(t *testing.T) {
+	const base = `AppName = "worker-test"
+AppCode = 101
+RunMode = "test"
+[HTTPServer]
+Listen = "127.0.0.1:0"
+[DB]
+Driver = "PostgreSQL"
+DSN = "postgres://localhost/db"
+[Worker]
+Concurrency = 1
+Lease = "30s"
+Poll = "1s"
+`
+	for _, tc := range []struct {
+		name, fields, wantErr string
+		maxModels             int
+		allowed               []string
+	}{
+		{name: "omitted"},
+		{name: "zero uses default", fields: `MaxModels = 0`},
+		{name: "upper bound", fields: `MaxModels = 256`, maxModels: 256},
+		{
+			name:    "normalized allowlist",
+			fields:  `AllowedModels = [" provider/model-v1 ", "` + strings.Repeat("a", 128) + `"]`,
+			allowed: []string{"provider/model-v1", strings.Repeat("a", 128)},
+		},
+		{name: "negative limit", fields: `MaxModels = -1`, wantErr: "Metrics.MaxModels"},
+		{name: "large limit", fields: `MaxModels = 257`, wantErr: "Metrics.MaxModels"},
+		{name: "blank name", fields: `AllowedModels = [" "]`, wantErr: "Metrics.AllowedModels"},
+		{name: "invalid name", fields: `AllowedModels = ["bad?name"]`, wantErr: "Metrics.AllowedModels"},
+		{name: "reserved other", fields: `AllowedModels = [" other "]`, wantErr: "Metrics.AllowedModels"},
+		{name: "reserved unknown", fields: `AllowedModels = ["unknown"]`, wantErr: "Metrics.AllowedModels"},
+		{name: "long name", fields: `AllowedModels = ["` + strings.Repeat("a", 129) + `"]`, wantErr: "Metrics.AllowedModels"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			raw := base
+			if tc.fields != "" {
+				raw += "\n[Metrics]\n" + tc.fields + "\n"
+			}
+			cfg, err := decodeConfig(t, writeConfig(t, raw))
+			if tc.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+					t.Fatalf("want %s validation error, got %v", tc.wantErr, err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			policy, err := cfg.Metrics.Policy()
+			if err != nil || policy.MaxModels != tc.maxModels ||
+				!slices.Equal(policy.AllowedModels, tc.allowed) {
 				t.Fatalf("policy=%+v err=%v", policy, err)
 			}
 		})

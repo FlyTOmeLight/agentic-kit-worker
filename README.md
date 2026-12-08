@@ -124,6 +124,10 @@ Worker 从持久化 Run 恢复 W3C 父上下文，关联模型轮次、摘要、
 
 启用 `MetricsEnable` 后，Prometheus 可以访问 `/metrics`。设有 `AdminListen` 时，只在管理监听地址暴露该路径。领取次数及耗时按工作类型和结果区分，续期次数区分成功、租约丢失和其他错误，续期耗时按工作类型记录。Run 指标同时记录在途并发和每个执行 epoch 的结果耗时。明确零消费的模型及摘要拒绝按本地重试、重新入队和禁止重试分别计数。指标标签不包含 Run、会话、租户或 Worker 标识。
 
+`agentic_worker_model_tokens_total` 为进程内尽力而为的运维吞吐量指标，在模型与摘要用量提交后按 `model`、`kind` 和 `token_type` 累计 token，可用 `rate(agentic_worker_model_tokens_total[5m])` 查询每秒吞吐量（权威计费账本仍以 PostgreSQL `durable_usage` 为准）。`kind` 为主模型 `model` 或压缩摘要 `summary`；`token_type` 为未命中缓存的 `input`、命中缓存的 `cached_input`、包含推理 token 的 `output`，以及 `TotalTokens` 超出输入输出明细之和时的 `unknown`。模型标签优先取冻结计价快照中的名称，其次取 Run 的模型名称。启动时会为关键告警目标标签（`insufficient_quota`、`http_429`、`claim error`、`lease_lost`、`model="other"` 及显式配置的 `AllowedModels` 四类 `token_type`）预置 `0` 值；在 Prometheus 完成进程启动后的首次基线抓取后，后续首次事件即可触发 `increase()`（若事件发生在首次抓取之前，仍受 Prometheus 新序列首样本限制，需后续增量或开启 `created_timestamp` 零值接入）。
+
+可在 `[Metrics]` 中通过 `AllowedModels` 设置模型名白名单。白名单为空时，每个 Worker 实例跟踪最先见到的 `MaxModels` 个有效模型名，默认 64，配置范围为 0 到 256，0 使用默认值。模型名去首尾空白后须为 1 到 128 个 ASCII 字母、数字或 `._:/@-` 字符。空模型名归入 `unknown`，非法模型名、保留名 `other` 和 `unknown`、白名单外或超出上限的名称归入 `other`。
+
 ### 模型计价
 
 API 在接受 Run 时冻结计价方式。Worker 只读取 `Spec.PricingFrozen` 和 `Spec.PricingSnapshot`，不查询部署价格表。Worker 配置中的 `[Pricing]` 参数（包括 `Models = []`）会明确导致启动失败，请将价格表迁移到 API。空 `[Pricing]` 与未配置等效。

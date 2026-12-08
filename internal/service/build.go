@@ -128,6 +128,10 @@ func newEngine(cfg *config.Config, store *durable.Store) (*engine.Engine, error)
 	if err != nil {
 		return nil, err
 	}
+	metricsPolicy, err := cfg.Metrics.Policy()
+	if err != nil {
+		return nil, err
+	}
 	var denied []string
 	if cfg.Evaluator.TokenEnv != "" {
 		denied = append(denied, cfg.Evaluator.TokenEnv)
@@ -148,7 +152,7 @@ func newEngine(cfg *config.Config, store *durable.Store) (*engine.Engine, error)
 	})
 	return &engine.Engine{
 		Store:                   store,
-		Metrics:                 engine.DefaultMetrics(),
+		Metrics:                 engine.DefaultMetrics().WithModelPolicy(metricsPolicy),
 		Build:                   builder.Build,
 		Summarizer:              adapters.Summarizer{Credentials: credentials},
 		ModelRetry:              modelRetry,

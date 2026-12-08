@@ -48,6 +48,29 @@ func TestNewEngineRejectsWorkerPricing(t *testing.T) {
 	}
 }
 
+func TestNewEngineMetricsPolicy(t *testing.T) {
+	first, err := newEngine(&config.Config{Metrics: config.MetricsConfig{MaxModels: 1}}, nil)
+	if err != nil || first.Metrics == nil {
+		t.Fatalf("first engine=%+v error=%v", first, err)
+	}
+	second, err := newEngine(&config.Config{Metrics: config.MetricsConfig{AllowedModels: []string{"test"}}}, nil)
+	if err != nil || second.Metrics == nil || second.Metrics == first.Metrics {
+		t.Fatalf("second engine=%+v error=%v", second, err)
+	}
+	for _, tc := range []struct {
+		metrics config.MetricsConfig
+		wantErr string
+	}{
+		{metrics: config.MetricsConfig{MaxModels: 257}, wantErr: "Metrics.MaxModels"},
+		{metrics: config.MetricsConfig{AllowedModels: []string{"unknown"}}, wantErr: "Metrics.AllowedModels"},
+	} {
+		built, err := newEngine(&config.Config{Metrics: tc.metrics}, nil)
+		if err == nil || !strings.Contains(err.Error(), tc.wantErr) || built != nil {
+			t.Fatalf("engine=%+v error=%v, want %s error", built, err, tc.wantErr)
+		}
+	}
+}
+
 func TestMetricsListenerAndReload(t *testing.T) {
 	engine.DefaultMetrics()
 	for _, admin := range []string{"", "127.0.0.1:0"} {

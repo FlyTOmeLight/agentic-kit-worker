@@ -10,6 +10,11 @@ IdleTimeout = 60000
 AdminListen = "${env:ADMIN_LISTEN_ADDR:}"
 MetricsEnable = "${env:METRICS_ENABLE:false}"
 
+# Optional model token metric labels. MaxModels applies only when AllowedModels is empty.
+# [Metrics]
+# AllowedModels = ["gpt-4.1", "provider/model-v2"]
+# MaxModels = 64
+
 [Telemetry]
 Enabled = "${env:TELEMETRY_ENABLED:false}"
 ServiceName = "${env:TELEMETRY_SERVICE_NAME:agentic-kit-worker}"
