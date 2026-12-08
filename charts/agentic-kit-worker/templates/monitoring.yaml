@@ -1,0 +1,75 @@
+{{- $metrics := default dict .Values.metrics }}
+{{- $svc := default dict $metrics.service }}
+{{- $sm := default dict $metrics.serviceMonitor }}
+{{- $metricsServiceEnabled := or $svc.enabled $sm.enabled }}
+{{- $metricsAdminPort := include "agentic-kit-worker.metricsAdminPort" . }}
+{{- $metricsSvcName := include "agentic-kit-worker.metricsServiceName" . }}
+{{- if $metricsServiceEnabled }}
+{{- if and (ne $metrics.enabled nil) (not $metrics.enabled) }}
+{{- fail "metrics.enabled must not be false when metrics.service or metrics.serviceMonitor is enabled" }}
+{{- end }}
+{{- $targetPort := "" }}
+{{- if ne $svc.targetPort nil }}
+  {{- $tpStr := toString $svc.targetPort | trim }}
+  {{- if not (regexMatch "^[1-9][0-9]*$" $tpStr) }}
+    {{- fail (printf "metrics.service.targetPort %q must be a decimal integer 1..65535" $tpStr) }}
+  {{- end }}
+  {{- $tp := atoi $tpStr }}
+  {{- if or (lt $tp 1) (gt $tp 65535) }}
+    {{- fail (printf "metrics.service.targetPort %q must be between 1 and 65535" $tpStr) }}
+  {{- end }}
+  {{- $targetPort = $tpStr }}
+{{- else if $metricsAdminPort }}
+  {{- $targetPort = "metrics" }}
+{{- else }}
+  {{- $targetPort = "health" }}
+{{- end }}
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ $metricsSvcName }}
+  labels:
+    app: {{ $metricsSvcName }}
+    app.kubernetes.io/component: worker-metrics
+  {{- with $svc.annotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+spec:
+  type: ClusterIP
+  selector:
+    app: {{ .Release.Name }}-worker
+  ports:
+    - name: metrics
+      port: {{ $svc.port | default 9091 }}
+      targetPort: {{ $targetPort }}
+{{- end }}
+{{- if $sm.enabled }}
+---
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  name: {{ include "agentic-kit-worker.serviceMonitorName" . }}
+  labels:
+    app: {{ .Release.Name }}-worker
+    {{- with $sm.additionalLabels }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+spec:
+  selector:
+    matchLabels:
+      app: {{ $metricsSvcName }}
+  endpoints:
+    - port: metrics
+      path: /metrics
+      interval: {{ $sm.interval | default "30s" }}
+      scrapeTimeout: {{ $sm.scrapeTimeout | default "10s" }}
+      {{- with $sm.relabelings }}
+      relabelings:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with $sm.metricRelabelings }}
+      metricRelabelings:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+{{- end }}

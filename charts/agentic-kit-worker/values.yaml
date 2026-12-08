@@ -5,6 +5,24 @@ image:
 existingSecret: ""
 replicas: 1
 
+# 可选观测配置；默认关闭，不改变现有部署。使用 adminListen（如 ":9091"）可将 /metrics 与健康端口分离。
+metrics:
+  enabled: null
+  adminListen: ""
+  service:
+    enabled: false
+    port: 9091
+    # 可选 targetPort 覆盖；默认在设置 adminListen 时使用其端口，否则复用健康端口 8081（health）。
+    targetPort: null
+    annotations: {}
+  serviceMonitor:
+    enabled: false
+    interval: 30s
+    scrapeTimeout: 10s
+    additionalLabels: {}
+    relabelings: []
+    metricRelabelings: []
+
 # 原生 server-go TOML；敏感值通过 existingSecret 提供的环境变量读取。
 applicationConfig: |
   AppName = "agentic-kit-worker"

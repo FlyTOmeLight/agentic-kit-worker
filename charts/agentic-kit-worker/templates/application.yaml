@@ -28,10 +28,25 @@ spec:
               mountPath: /conf/server/logger.toml
               subPath: logger.toml
               readOnly: true
-          ports: [{name: health, containerPort: 8081}]
+          ports:
+            - name: health
+              containerPort: 8081
+            {{- with (include "agentic-kit-worker.metricsAdminPort" .) }}
+            - name: metrics
+              containerPort: {{ . }}
+            {{- end }}
           env:
             - name: LISTEN_ADDR
               value: "0.0.0.0:8081"
+            {{- $metrics := default dict .Values.metrics }}
+            {{- if ne $metrics.enabled nil }}
+            - name: METRICS_ENABLE
+              value: {{ $metrics.enabled | quote }}
+            {{- end }}
+            {{- with $metrics.adminListen }}
+            - name: ADMIN_LISTEN_ADDR
+              value: {{ . | quote }}
+            {{- end }}
           readinessProbe:
             httpGet: {path: /healthz, port: health}
           livenessProbe:
