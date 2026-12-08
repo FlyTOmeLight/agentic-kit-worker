@@ -22,6 +22,7 @@ type Config struct {
 	Redis        frameworkredis.Config
 	Worker       WorkerConfig
 	Browser      BrowserConfig
+	Attachments  AttachmentsConfig
 	Credentials  CredentialsConfig
 	ControlPlane ControlPlaneConfig
 	Evaluator    EvaluatorConfig
@@ -30,6 +31,30 @@ type Config struct {
 	ModelRetry   ModelRetryConfig
 	HTTPServer   conf.HTTPServerConfig
 	Telemetry    telemetry.Config
+}
+
+type AttachmentsConfig struct {
+	ArtifactDirectEnabled bool
+	PDFEnabled            bool
+	TrustedModelOrigins   []string
+}
+
+func (c AttachmentsConfig) Policy() (engine.AttachmentsPolicy, error) {
+	origins := make([]string, 0, len(c.TrustedModelOrigins))
+	for _, raw := range c.TrustedModelOrigins {
+		norm, ok := engine.NormalizeModelOrigin(raw)
+		if !ok {
+			return engine.AttachmentsPolicy{}, errors.New(
+				"Attachments.TrustedModelOrigins entries must be https://host[:port] origins without paths or credentials",
+			)
+		}
+		origins = append(origins, norm)
+	}
+	return engine.AttachmentsPolicy{
+		ArtifactDirectEnabled: c.ArtifactDirectEnabled,
+		PDFEnabled:            c.PDFEnabled,
+		TrustedModelOrigins:   origins,
+	}, nil
 }
 
 type CredentialsConfig struct {
@@ -172,6 +197,22 @@ func (cfg Config) Validate() error {
 	}
 	if cfg.Evaluator.BaseURL != "" && cfg.Evaluator.TokenEnv == "" {
 		return errors.New("Evaluator.TokenEnv is required when BaseURL is set")
+	}
+	policy, err := cfg.Attachments.Policy()
+	if err != nil {
+		return err
+	}
+	if policy.ArtifactDirectEnabled {
+		if cfg.ControlPlane.BaseURL == "" {
+			return errors.New(
+				"ControlPlane.BaseURL is required when Attachments.ArtifactDirectEnabled is true",
+			)
+		}
+		if len(policy.TrustedModelOrigins) == 0 {
+			return errors.New(
+				"Attachments.TrustedModelOrigins must list trusted HTTPS model origins when Attachments.ArtifactDirectEnabled is true",
+			)
+		}
 	}
 	if cfg.Compaction.MaxInputBytes < 0 {
 		return errors.New("Compaction.MaxInputBytes must not be negative")

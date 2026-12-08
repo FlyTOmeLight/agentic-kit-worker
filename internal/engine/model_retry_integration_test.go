@@ -471,11 +471,21 @@ func TestModelRetryNetwork(t *testing.T) {
 			case durable.Failed:
 				url = "http://model-" + durable.NewID() + ".invalid"
 			case durable.Blocked:
-				target := url
-				upstream := httptest.NewServer(
+				var upstream *httptest.Server
+				upstream = httptest.NewServer(
 					http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 						forwarded.Add(1)
-						http.Redirect(w, r, target+r.URL.Path, http.StatusTemporaryRedirect)
+						w.Header().Set("Connection", "close")
+						http.Redirect(
+							w,
+							r,
+							upstream.URL+"/closed-hop",
+							http.StatusTemporaryRedirect,
+						)
+						if f, ok := w.(http.Flusher); ok {
+							f.Flush()
+						}
+						_ = upstream.Listener.Close()
 					}),
 				)
 				defer upstream.Close()

@@ -228,7 +228,12 @@ func (w *Worker) execute(parent context.Context, run *durable.Run) {
 	recordSpanError(runSpan, err)
 	metrics.runDuration.WithLabelValues(outcome).Observe(time.Since(started).Seconds())
 	if err != nil && !errors.Is(err, context.Canceled) && !errors.Is(err, durable.ErrLeaseLost) && w.Log != nil {
-		w.Log.Errorf(parent, "run %s interrupted; lease expiry will trigger recovery: %v", run.ID, err)
+		w.Log.Errorf(
+			parent,
+			"run %s interrupted; lease expiry will trigger recovery: %s",
+			run.ID,
+			(*SecretRedactor)(nil).RedactError(err),
+		)
 	}
 	// On process shutdown or lost lease, never overwrite a newer owner's state.
 }

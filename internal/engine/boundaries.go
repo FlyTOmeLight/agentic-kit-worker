@@ -78,14 +78,15 @@ func (m *boundaryModel) useStreaming() bool {
 func (m *boundaryModel) generateOnce(
 	ctx context.Context, input []*schema.Message, opts ...model.Option,
 ) (result *schema.Message, resultErr error) {
+	s := m.execution
 	if !components.IsCallbacksEnabled(m.BaseChatModel) {
 		ctx = callbacks.OnStart(ctx, input)
 		defer func() {
 			if resultErr != nil {
-				callbacks.OnError(ctx, resultErr)
+				callbacks.OnError(ctx, errors.New(s.redactor.RedactError(resultErr)))
 				return
 			}
-			callbacks.OnEnd(ctx, result)
+			callbacks.OnEnd(ctx, s.redactor.RedactMessage(result))
 		}()
 	}
 	msg, err := m.BaseChatModel.Generate(ctx, input, opts...)
@@ -98,14 +99,15 @@ func (m *boundaryModel) generateOnce(
 func (m *boundaryModel) collectStream(
 	ctx context.Context, input []*schema.Message, opts ...model.Option,
 ) (result *schema.Message, streamEstablished bool, resultErr error) {
+	s := m.execution
 	if !components.IsCallbacksEnabled(m.BaseChatModel) {
 		ctx = callbacks.OnStart(ctx, input)
 		defer func() {
 			if resultErr != nil {
-				callbacks.OnError(ctx, resultErr)
+				callbacks.OnError(ctx, errors.New(s.redactor.RedactError(resultErr)))
 				return
 			}
-			callbacks.OnEnd(ctx, result)
+			callbacks.OnEnd(ctx, s.redactor.RedactMessage(result))
 		}()
 	}
 	streamCtx, cancel := context.WithCancelCause(ctx)
@@ -138,29 +140,32 @@ func (m *boundaryModel) collectStream(
 	if reader == nil {
 		return nil, streamEstablished, errors.New("model returned no stream")
 	}
-	s := m.execution
 	var publisher DeltaPublisher
 	if s.newDeltaPublisher != nil {
 		publisher = s.newDeltaPublisher(context.WithoutCancel(ctx))
 	}
+	delta := durable.StreamDelta{RunID: s.run.ID, Epoch: s.run.Epoch, Turn: int64(s.state.Turn)}
+	var reasoningOffset, contentOffset int64
+	publish := func(kind, text string, offset *int64) {
+		if text == "" || publisher == nil {
+			return
+		}
+		delta.Kind, delta.Delta, delta.Offset, delta.CreatedAt = kind, text, *offset, time.Now().UTC()
+		publisher.Publish(delta)
+		*offset += int64(len(text))
+	}
+	reasoningRedactor := NewStreamingRedactor(s.redactor)
+	contentRedactor := NewStreamingRedactor(s.redactor)
 	if publisher != nil {
 		defer func() {
+			publish(durable.EventModelReasoningDelta, reasoningRedactor.Flush(), &reasoningOffset)
+			publish(durable.EventModelContentDelta, contentRedactor.Flush(), &contentOffset)
 			timer.Stop()
 			cancel(nil)
 			flushCtx, cancelFlush := context.WithTimeout(context.WithoutCancel(ctx), streamFlushTimeout)
 			defer cancelFlush()
 			publisher.Flush(flushCtx)
 		}()
-	}
-	delta := durable.StreamDelta{RunID: s.run.ID, Epoch: s.run.Epoch, Turn: int64(s.state.Turn)}
-	var reasoningOffset, contentOffset int64
-	publish := func(kind, text string, offset *int64) {
-		if text == "" {
-			return
-		}
-		delta.Kind, delta.Delta, delta.Offset, delta.CreatedAt = kind, text, *offset, time.Now().UTC()
-		publisher.Publish(delta)
-		*offset += int64(len(text))
 	}
 	var chunks []*schema.Message
 	var streamErr error
@@ -173,8 +178,16 @@ func (m *boundaryModel) collectStream(
 			timer.Reset(idleTimeout)
 			chunks = append(chunks, chunk)
 			if publisher != nil {
-				publish(durable.EventModelReasoningDelta, chunk.ReasoningContent, &reasoningOffset)
-				publish(durable.EventModelContentDelta, chunk.Content, &contentOffset)
+				publish(
+					durable.EventModelReasoningDelta,
+					reasoningRedactor.Write(chunk.ReasoningContent),
+					&reasoningOffset,
+				)
+				publish(
+					durable.EventModelContentDelta,
+					contentRedactor.Write(chunk.Content),
+					&contentOffset,
+				)
 			}
 		}
 		if receiveErr != nil {
@@ -216,8 +229,27 @@ func (m *boundaryModel) call(
 	var tokens int64
 	var previous *durable.ContextInfo
 	var targetTokens, targetBytes int64
+	var outbound *OutboundMedia
+	defer func() {
+		if outbound != nil {
+			outbound.Release()
+		}
+	}()
 	for attempt := 0; ; attempt++ {
-		prepared, info, err := m.prepareAttempt(ctx, input, attempt, targetTokens, targetBytes, opts...)
+		if outbound != nil {
+			outbound.Release()
+			outbound = nil
+		}
+		var prepared []*schema.Message
+		var info *durable.ContextInfo
+		var err error
+		prepared, outbound, info, err = m.prepareAttempt(
+			ctx,
+			input,
+			attempt,
+			targetTokens,
+			targetBytes,
+			opts...)
 		if err != nil {
 			return nil, err
 		}
@@ -245,6 +277,7 @@ func (m *boundaryModel) call(
 		for transientRetry := 0; ; transientRetry++ {
 			streaming := m.useStreaming()
 			callCtx, observed := observeModelAttempt(callParent)
+			callCtx = WithSecretRedactor(WithOutboundMedia(callCtx, outbound), s.redactor)
 			var msg *schema.Message
 			var streamEstablished bool
 			if streaming {
@@ -257,7 +290,46 @@ func (m *boundaryModel) call(
 				isStreamOptionsUnsupportedError(callErr) {
 				s.state.StreamFallback = true
 				retryCount++
+				// Clear InflightModel durably before refreshing attachments or re-checking
+				// lease/budget so a crash mid-refresh never falsely blocks the run.
+				marker := s.state.InflightModel
+				s.state.InflightModel = nil
+				if s.store != nil {
+					if saveErr := s.store.SaveState(
+						ctx,
+						s.run.Lease(),
+						s.encode(),
+					); saveErr != nil {
+						s.state.InflightModel = marker
+						return nil, saveErr
+					}
+				}
+				refreshed, refreshErr := s.refreshOutboundMedia(ctx, outbound)
+				if refreshErr != nil {
+					if !errors.Is(refreshErr, durable.ErrLeaseLost) {
+						s.retry = isRetryableAttachmentError(refreshErr)
+					}
+					return nil, refreshErr
+				}
+				outbound = refreshed
+				if s.store != nil {
+					if budgetErr := s.store.CheckUsageBudget(ctx, s.run.Lease()); budgetErr != nil {
+						return nil, budgetErr
+					}
+				}
+				s.state.InflightModel = marker
+				if s.store != nil {
+					if saveErr := s.store.SaveState(
+						ctx,
+						s.run.Lease(),
+						s.encode(),
+					); saveErr != nil {
+						s.state.InflightModel = nil
+						return nil, saveErr
+					}
+				}
 				callCtx, observed = observeModelAttempt(callParent)
+				callCtx = WithSecretRedactor(WithOutboundMedia(callCtx, outbound), s.redactor)
 				msg, callErr = m.generateOnce(callCtx, prepared, opts...)
 			}
 			generated, hasUsage := hasModelOutput(msg), hasModelUsage(msg)
@@ -280,6 +352,15 @@ func (m *boundaryModel) call(
 					reason,
 					time.Duration(observed.retryAfter.Load()),
 					callErr,
+					func(refreshCtx context.Context) error {
+						refreshed, refreshErr := s.refreshOutboundMedia(refreshCtx, outbound)
+						if refreshErr != nil {
+							s.retry = isRetryableAttachmentError(refreshErr)
+							return refreshErr
+						}
+						outbound = refreshed
+						return nil
+					},
 				); err != nil {
 					return nil, err
 				}
@@ -304,7 +385,7 @@ func (m *boundaryModel) call(
 			ctx,
 			s.run.Lease(),
 			attempt+1,
-			callErr.Error(),
+			s.redactor.RedactError(callErr),
 			s.encode(),
 		); err != nil {
 			s.state.InflightModel = marker
@@ -335,7 +416,11 @@ func (m *boundaryModel) call(
 			info.InputBytes >= previous.InputBytes
 		if attempt >= maxReactiveOverflowAttempts || atFloor || noShrink {
 			s.retry = false
-			return nil, fmt.Errorf("%w: %v", ErrContextCompressionExhausted, callErr)
+			return nil, fmt.Errorf(
+				"%w: %s",
+				ErrContextCompressionExhausted,
+				s.redactor.RedactError(callErr),
+			)
 		}
 		previous = info
 	}
@@ -359,33 +444,45 @@ func hasModelUsage(msg *schema.Message) bool {
 func (m *boundaryModel) prepareAttempt(
 	ctx context.Context, input []*schema.Message, attempt int, targetTokens, targetBytes int64,
 	opts ...model.Option,
-) ([]*schema.Message, *durable.ContextInfo, error) {
+) ([]*schema.Message, *OutboundMedia, *durable.ContextInfo, error) {
 	s := m.execution
 	if s.state.Turn >= s.run.Spec.MaxTurns {
-		return nil, nil, fmt.Errorf("model turn limit exceeded: %d", s.run.Spec.MaxTurns)
+		return nil, nil, nil, fmt.Errorf("model turn limit exceeded: %d", s.run.Spec.MaxTurns)
 	}
 	if s.store != nil {
 		if err := s.store.CheckUsageBudget(ctx, s.run.Lease()); err != nil {
-			return nil, nil, err
+			return nil, nil, nil, err
 		}
 		_, err := s.store.TakePendingSteer(ctx, s.run.Lease(), func(steer string) json.RawMessage {
 			s.state.Steers = append(s.state.Steers, steer)
 			return s.encode()
 		})
 		if err != nil {
-			return nil, nil, err
+			return nil, nil, nil, err
 		}
 	}
 	options := model.GetCommonOptions(&model.Options{}, opts...)
-	input, info, _, err := s.prepareModelInput(ctx, input, options.Tools, attempt, targetTokens, targetBytes)
+	input, projected, info, _, err := s.prepareModelInputWithProjection(
+		ctx, input, options.Tools, attempt, targetTokens, targetBytes,
+	)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 	if err := s.waitRetryNotBefore(ctx); err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
+	}
+	// Materialize, validate, and budget-check all direct attachments BEFORE
+	// persisting InflightModel so pre-dispatch failures never block as unknown consumption.
+	outbound, err := s.materializeDirectAttachments(ctx, input, projected)
+	if err != nil {
+		if !errors.Is(err, durable.ErrLeaseLost) {
+			s.retry = isRetryableAttachmentError(err)
+		}
+		return nil, nil, nil, err
 	}
 	if err := s.store.CheckUsageBudget(ctx, s.run.Lease()); err != nil {
-		return nil, nil, err
+		outbound.Release()
+		return nil, nil, nil, err
 	}
 	turn := int64(s.state.Turn)
 	s.state.InflightModel = &InflightModel{Kind: "model", Sequence: turn}
@@ -396,9 +493,10 @@ func (m *boundaryModel) prepareAttempt(
 		Turn:    &turn,
 	}); err != nil {
 		s.state.InflightModel = nil
-		return nil, nil, err
+		outbound.Release()
+		return nil, nil, nil, err
 	}
-	return input, info, nil
+	return input, outbound, info, nil
 }
 
 func (m *boundaryModel) complete(ctx context.Context, msg *schema.Message, callErr error) (*schema.Message, error) {
@@ -425,6 +523,7 @@ func (m *boundaryModel) complete(ctx context.Context, msg *schema.Message, callE
 	s.state.ReturnDirectlyStep = ""
 	s.state.InflightModel = nil
 	if callErr == nil {
+		msg = s.redactor.RedactMessage(msg)
 		s.state.PendingModel = msg
 		s.state.UsageAnchor = &UsageAnchor{
 			Turn: callTurn, PromptTokens: int64(usage.PromptTokens),
@@ -764,7 +863,7 @@ func (s *execution) finishToolFeedback(ctx context.Context, stepID, feedback str
 
 func (s *execution) recordReturnDirectly(callID, result string) {
 	if callID == s.state.ReturnDirectlyStep && !toolHasError(result) {
-		final := result
+		final := s.redactor.RedactString(result)
 		s.state.Final = &final
 	}
 }

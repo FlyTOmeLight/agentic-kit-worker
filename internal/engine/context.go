@@ -388,6 +388,16 @@ func (s *execution) prepareModelInput(
 	ctx context.Context, stateMessages []*schema.Message, tools []*schema.ToolInfo,
 	reactiveAttempt int, targetTokens, targetBytes int64,
 ) ([]*schema.Message, *durable.ContextInfo, int64, error) {
+	rendered, _, info, tokens, err := s.prepareModelInputWithProjection(
+		ctx, stateMessages, tools, reactiveAttempt, targetTokens, targetBytes,
+	)
+	return rendered, info, tokens, err
+}
+
+func (s *execution) prepareModelInputWithProjection(
+	ctx context.Context, stateMessages []*schema.Message, tools []*schema.ToolInfo,
+	reactiveAttempt int, targetTokens, targetBytes int64,
+) ([]*schema.Message, []contextbuilder.Message, *durable.ContextInfo, int64, error) {
 	snapshot := s.modelSnapshot()
 	budget := snapshot.Budget
 	if budget.CounterVersion == "" {
@@ -395,31 +405,36 @@ func (s *execution) prepareModelInput(
 	}
 	counter, err := contextbuilder.ResolveCounter(budget.CounterVersion)
 	if err != nil {
-		return nil, nil, 0, err
+		return nil, nil, nil, 0, err
 	}
 	projection := durable.ContextProjection{}
 	if s.store != nil {
 		projection, err = s.store.CompactionContext(ctx, s.run.Lease())
 		if err != nil {
-			return nil, nil, 0, err
+			return nil, nil, nil, 0, err
 		}
 	}
 	in := contextbuilder.BuildInput{
-		FrozenMaterials: snapshot.Materials, Policy: snapshot.Policy, Budget: budget, Counter: counter,
-		DirectModalities: s.run.Spec.Model.InputModalities, Steers: s.state.Steers,
+		FrozenMaterials:           snapshot.Materials,
+		Policy:                    snapshot.Policy,
+		Budget:                    budget,
+		Counter:                   counter,
+		DirectArtifactAttachments: s.allowDirectArtifacts(),
+		DirectModalities:          s.effectiveDirectModalities(),
+		Steers:                    s.state.Steers,
 	}
 	in.FrozenMaterials.Tools = make([]contextbuilder.ToolDefinition, 0, len(tools))
 	for _, tool := range tools {
 		if tool == nil {
-			return nil, nil, 0, errors.New("nil tool definition")
+			return nil, nil, nil, 0, errors.New("nil tool definition")
 		}
 		parameters, err := tool.ParamsOneOf.ToJSONSchema()
 		if err != nil {
-			return nil, nil, 0, err
+			return nil, nil, nil, 0, err
 		}
 		encoded, err := json.Marshal(parameters)
 		if err != nil {
-			return nil, nil, 0, err
+			return nil, nil, nil, 0, err
 		}
 		in.FrozenMaterials.Tools = append(in.FrozenMaterials.Tools, contextbuilder.ToolDefinition{
 			Name: tool.Name, Description: tool.Desc, Parameters: encoded,
@@ -475,7 +490,7 @@ func (s *execution) prepareModelInput(
 	}
 	turn, err := prepareTurn()
 	if err != nil {
-		return nil, nil, 0, err
+		return nil, nil, nil, 0, err
 	}
 
 	// Measure before budget-driven reductions so earlier omission cannot
@@ -487,7 +502,7 @@ func (s *execution) prepareModelInput(
 	baseline.Budget.MaxInputBytes = 0
 	measured, err := contextbuilder.Build(baseline)
 	if err != nil {
-		return nil, nil, 0, err
+		return nil, nil, nil, 0, err
 	}
 	estimated := measured.Usage.InputTokens
 	usedAnchor := false
@@ -535,11 +550,11 @@ func (s *execution) prepareModelInput(
 			targetBytes,
 		)
 		if compactErr != nil {
-			return nil, nil, 0, compactErr
+			return nil, nil, nil, 0, compactErr
 		}
 		turn, err = prepareTurn()
 		if err != nil {
-			return nil, nil, 0, err
+			return nil, nil, nil, 0, err
 		}
 		result, err = buildWithSkillFallback(in, skillHint)
 	} else if !needsCompression(result, err) && s.state.SummaryProgress != nil {
@@ -573,7 +588,7 @@ func (s *execution) prepareModelInput(
 		result, err = buildWithSkillFallback(in, skillHint)
 	}
 	if err != nil {
-		return nil, nil, 0, err
+		return nil, nil, nil, 0, err
 	}
 	info := &durable.ContextInfo{
 		InputTokens:          result.Usage.InputTokens,
@@ -601,7 +616,7 @@ func (s *execution) prepareModelInput(
 	s.lastEstimatedInputTokens = result.Usage.InputTokens
 	s.lastUsedUsageAnchor = usedAnchor
 	s.lastReactiveAttempt = reactiveAttempt
-	return turn.render(result.Messages), info, result.Usage.InputTokens, nil
+	return turn.render(result.Messages), result.Messages, info, result.Usage.InputTokens, nil
 }
 
 func buildWithSkillFallback(in contextbuilder.BuildInput, reloadHint string) (contextbuilder.BuildResult, error) {

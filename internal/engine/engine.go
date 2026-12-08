@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net/http"
 	"sort"
 	"strings"
 	"time"
@@ -72,6 +73,10 @@ type Engine struct {
 	Summarizer              Summarizer
 	ModelRetry              ModelRetryPolicy
 	SkillReader             SkillReader
+	AttachmentAccessor      AttachmentAccessor
+	Attachments             AttachmentsPolicy
+	PDFValidator            PDFValidator
+	PublicPDFClient         *http.Client
 	CompactionMaxBytes      int
 	StreamFirstChunkTimeout time.Duration
 	StreamIdleTimeout       time.Duration
@@ -181,12 +186,19 @@ func (e *Engine) executeEpoch(
 	})
 	s := &execution{
 		store: e.Store, run: run,
-		summarizer: e.Summarizer, skillReader: e.SkillReader, compactionMaxBytes: e.CompactionMaxBytes,
+		summarizer: e.Summarizer, skillReader: e.SkillReader,
+		attachmentAccessor:      e.AttachmentAccessor,
+		attachmentsPolicy:       e.Attachments,
+		pdfValidator:            e.PDFValidator,
+		publicPDFClient:         e.PublicPDFClient,
+		redactor:                NewSecretRedactor(),
+		compactionMaxBytes:      e.CompactionMaxBytes,
 		streamFirstChunkTimeout: e.StreamFirstChunkTimeout,
 		streamIdleTimeout:       e.StreamIdleTimeout,
 		modelRetry:              e.ModelRetry,
 		newDeltaPublisher:       e.NewDeltaPublisher,
 	}
+	defer s.releaseAttachments()
 	fail := func(cause error) error {
 		if ctx.Err() == nil {
 			recordSpanError(trace.SpanFromContext(ctx), cause)
@@ -436,7 +448,7 @@ func (e *Engine) executeEpoch(
 			e.Store.CommitBoundary(ctx, run.Lease(), durable.Boundary{
 				Kind:   durable.BoundaryComplete,
 				State:  s.encode(),
-				Output: final.Content,
+				Output: s.redactor.RedactString(final.Content),
 			}),
 		)
 	}
@@ -445,8 +457,8 @@ func (e *Engine) executeEpoch(
 	}
 	if marker := s.state.InflightModel; marker != nil {
 		return block(fmt.Sprintf(
-			"model dispatch #%d (%s) has unknown consumption; automatic replay is disabled: %v",
-			marker.Sequence, marker.Kind, err,
+			"model dispatch #%d (%s) has unknown consumption; automatic replay is disabled: %s",
+			marker.Sequence, marker.Kind, s.redactor.RedactError(err),
 		))
 	}
 	if s.retry {
@@ -494,7 +506,7 @@ func (s *execution) commitRetry(
 	cause error,
 	delay time.Duration,
 ) error {
-	if err := s.store.Retry(ctx, s.run.Lease(), s.encode(), cause.Error(), delay); err != nil {
+	if err := s.store.Retry(ctx, s.run.Lease(), s.encode(), s.redactor.RedactError(cause), delay); err != nil {
 		return err
 	}
 	// Attempt and MaxAttempts are fixed under the successfully committed lease.

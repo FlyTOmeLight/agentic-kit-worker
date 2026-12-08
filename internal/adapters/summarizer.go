@@ -22,6 +22,15 @@ type Summarizer struct {
 var summaryHTTPClient = &http.Client{
 	Transport: retryAfterTransport{base: http.DefaultTransport},
 	Timeout:   2 * time.Minute,
+	CheckRedirect: func(req *http.Request, via []*http.Request) error {
+		if len(via) > 0 && !sameCanonicalOrigin(via[len(via)-1].URL, req.URL) {
+			return http.ErrUseLastResponse
+		}
+		if len(via) >= 10 {
+			return http.ErrUseLastResponse
+		}
+		return nil
+	},
 }
 
 func (s Summarizer) Summarize(ctx context.Context, input engine.SummaryInput) (string, error) {

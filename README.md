@@ -2,7 +2,7 @@
 
 独立部署的 Agent 执行进程。从 PostgreSQL 领取任务，用 Eino ADK `ChatModelAgent + Runner` 执行单 Agent ReAct。Eino 管理模型／工具循环、消息上下文和 checkpoint；平台保存 checkpoint、执行权与工具结果，进程重启后由其他实例接管。
 
-Worker 在 `go.mod` 中固定配套的 `agentic-kit-api` 版本。P2-10 使用本地 API 工作区联编，独立构建依赖发布包含 `pkg/telemetry` 与 `Run.TraceParent` 的 API 版本并更新 Worker 引用。当前使用 Go 1.27.1、server-go v0.18.1 和 Eino v0.9.2。运行方式、模块认证与可选 `go work` 联合开发见 [API 启动说明](https://github.com/FlyTOmeLight/agentic-kit-api/blob/main/README.md)。
+Worker 在 `go.mod` 中固定配套的 `agentic-kit-api` 版本（当前固定 `v0.18.0`），使用 Go 1.27.1、server-go v0.18.1 和 Eino v0.9.2。运行方式、模块认证与可选 `go work` 联合开发见 [API 启动说明](https://github.com/FlyTOmeLight/agentic-kit-api/blob/main/README.md)。
 私有 GitHub 模块的模块校验将关闭：`GONOSUMDB=github.com/FlyTOmeLight/*`（默认 Go 环境通过 `GOPRIVATE` 也能达到相同效果）。
 
 ## 项目结构
@@ -94,7 +94,10 @@ go run ./cmd/worker -log-config conf/server/logger.toml
 | Worker.StreamIdleTimeout | WORKER_STREAM_IDLE_TIMEOUT | 2m，首帧到达后的分片间空闲超时 |
 | Browser.Enabled | — | false，浏览器工具、Goal 浏览器续轮与 SubAgent 浏览器派发的开关 |
 | Credentials.AllowedEnvPrefixes / AllowedEnvVars | — | 凭据白名单，限制 Agent 的 `apiKeyEnv`/HTTP 与 MCP `tokenEnv` 可读环境变量；平台保留变量（含 `AGENTIC_API_TOKEN`、`SANDBOX_CENTER_TOKEN`）、`ControlPlane.TokenEnv`、`Evaluator.TokenEnv` 与当前 Run 绑定的 `Filesystem.TokenEnv` 始终禁读。**多租户生产环境必须配置** |
-| ControlPlane.BaseURL / ControlPlane.TokenEnv | AGENTIC_API_URL / AGENTIC_API_TOKEN_ENV | 可选，配置后启用 `load_skill` 经 API 按需读取冻结 Skill 文件，空则不连接 API |
+| ControlPlane.BaseURL / ControlPlane.TokenEnv | AGENTIC_API_URL / AGENTIC_API_TOKEN_ENV | 可选，配置后启用 `load_skill` 与私有 Artifact 附件经 API 租约访问，空则不连接 API |
+| Attachments.ArtifactDirectEnabled | WORKER_ATTACHMENTS_ARTIFACT_DIRECT_ENABLED | false，开启后允许经 `[ControlPlane]` 拉取冻结 Artifact 附件的短生命周期签名 URL / inline 载荷直传可信模型端点 |
+| Attachments.PDFEnabled | WORKER_ATTACHMENTS_PDF_ENABLED | false，开启后允许将 `document`（`application/pdf`）经 `--internal-validate-pdf` 隔离进程校验后以原生 PDF 形式直传模型 |
+| Attachments.TrustedModelOrigins | — | 可信 HTTPS 模型端点 Origin 白名单；`ArtifactDirectEnabled = true` 时必填，阻止私密附件发往未授权端点 |
 | Compaction.MaxInputBytes | COMPACTION_MAX_INPUT_BYTES | 65536，未配置模型窗口时用于提前触发字节压缩，0 表示沿用快照的字节阈值 |
 | Evaluator.BaseURL / Evaluator.TokenEnv | SANDBOX_CENTER_URL / SANDBOX_CENTER_TOKEN_ENV | 可选，配置后启用沙箱 Goal 验收，空则保持 fail-closed |
 

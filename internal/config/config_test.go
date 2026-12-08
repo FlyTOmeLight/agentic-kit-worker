@@ -75,6 +75,78 @@ func TestFrameworkConfig(t *testing.T) {
 		cfg.ModelRetry.BaseDelay != 20*time.Millisecond || cfg.ModelRetry.MaxDelay != time.Minute {
 		t.Fatalf("ModelRetry configuration not decoded: %+v", cfg.ModelRetry)
 	}
+	if cfg.Attachments.ArtifactDirectEnabled || cfg.Attachments.PDFEnabled ||
+		len(cfg.Attachments.TrustedModelOrigins) != 0 {
+		t.Fatalf("Attachments must default disabled: %+v", cfg.Attachments)
+	}
+}
+
+func TestAttachmentsConfiguration(t *testing.T) {
+	const base = `AppName = "worker-test"
+AppCode = 101
+RunMode = "test"
+[HTTPServer]
+Listen = "127.0.0.1:0"
+[DB]
+Driver = "PostgreSQL"
+DSN = "postgres://localhost/db"
+[Worker]
+Concurrency = 1
+Lease = "30s"
+Poll = "1s"
+`
+	for _, tc := range []struct {
+		name    string
+		extra   string
+		wantErr string
+	}{
+		{name: "defaults disabled"},
+		{name: "pdf enabled alone", extra: "[Attachments]\nPDFEnabled = true\n"},
+		{
+			name:    "artifact direct without control plane rejected",
+			extra:   "[Attachments]\nArtifactDirectEnabled = true\nTrustedModelOrigins = [\"https://api.openai.com\"]\n",
+			wantErr: "ControlPlane.BaseURL",
+		},
+		{
+			name:    "artifact direct without trusted origins rejected",
+			extra:   "[ControlPlane]\nBaseURL = \"http://api:8080\"\nTokenEnv = \"T\"\n[Attachments]\nArtifactDirectEnabled = true\n",
+			wantErr: "TrustedModelOrigins",
+		},
+		{
+			name:    "http trusted model origin rejected",
+			extra:   "[Attachments]\nTrustedModelOrigins = [\"http://api.openai.com\"]\n",
+			wantErr: "https://host[:port]",
+		},
+		{
+			name:    "origin with path rejected",
+			extra:   "[Attachments]\nTrustedModelOrigins = [\"https://api.openai.com/v1\"]\n",
+			wantErr: "https://host[:port]",
+		},
+		{
+			name:  "valid artifact direct and normalized https origin",
+			extra: "[ControlPlane]\nBaseURL = \"http://api:8080\"\nTokenEnv = \"T\"\n[Attachments]\nArtifactDirectEnabled = true\nPDFEnabled = true\nTrustedModelOrigins = [\"https://API.OpenAI.com:443\"]\n",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg, err := decodeConfig(t, writeConfig(t, base+tc.extra))
+			if tc.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+					t.Fatalf("want error containing %q, got %v", tc.wantErr, err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if tc.name == "valid artifact direct and normalized https origin" {
+				policy, pErr := cfg.Attachments.Policy()
+				if pErr != nil || !policy.ArtifactDirectEnabled || !policy.PDFEnabled ||
+					!policy.IsTrustedModelEndpoint("https://api.openai.com/v1") {
+					t.Fatalf("policy = %+v, err=%v", policy, pErr)
+				}
+			}
+		})
+	}
 }
 
 func TestModelRetryConfiguration(t *testing.T) {

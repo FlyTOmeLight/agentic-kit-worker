@@ -12,10 +12,16 @@ import (
 	"github.com/FlyTOmeLight/server-go/app"
 	"github.com/FlyTOmeLight/server-go/logger"
 
+	"github.com/FlyTOmeLight/agentic-kit-worker/internal/engine"
 	"github.com/FlyTOmeLight/agentic-kit-worker/internal/service"
 )
 
 func main() {
+	for _, arg := range os.Args[1:] {
+		if arg == engine.InternalValidatePDFFlag {
+			os.Exit(engine.RunPDFValidatorProcess(os.Stdin, os.Stdout))
+		}
+	}
 	if err := run(); err != nil && !errors.Is(err, context.Canceled) {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)

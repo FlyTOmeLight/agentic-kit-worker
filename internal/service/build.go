@@ -88,6 +88,7 @@ func Build(ctx context.Context, runtime *app.Runtime, cfg *config.Config) error 
 			return clientErr
 		}
 		executionEngine.SkillReader = engine.HTTPSkillReader{Client: cpClient.Executions}
+		executionEngine.AttachmentAccessor = engine.HTTPAttachmentAccessor{Client: cpClient.Executions}
 		svc.closers = append(svc.closers, cpClient.Close)
 	}
 	if cfg.Evaluator.BaseURL != "" {
@@ -123,6 +124,10 @@ func newEngine(cfg *config.Config, store *durable.Store) (*engine.Engine, error)
 	if err != nil {
 		return nil, err
 	}
+	attachmentsPolicy, err := cfg.Attachments.Policy()
+	if err != nil {
+		return nil, err
+	}
 	var denied []string
 	if cfg.Evaluator.TokenEnv != "" {
 		denied = append(denied, cfg.Evaluator.TokenEnv)
@@ -147,6 +152,8 @@ func newEngine(cfg *config.Config, store *durable.Store) (*engine.Engine, error)
 		Build:                   builder.Build,
 		Summarizer:              adapters.Summarizer{Credentials: credentials},
 		ModelRetry:              modelRetry,
+		Attachments:             attachmentsPolicy,
+		PDFValidator:            engine.NewSubprocessPDFValidator(),
 		CompactionMaxBytes:      cfg.Compaction.MaxInputBytes,
 		StreamFirstChunkTimeout: cfg.Worker.StreamFirstChunkTimeout,
 		StreamIdleTimeout:       cfg.Worker.StreamIdleTimeout,

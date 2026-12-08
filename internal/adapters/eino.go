@@ -1,6 +1,7 @@
 package adapters
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
@@ -9,6 +10,7 @@ import (
 	"io"
 	"math"
 	"net/http"
+	"net/url"
 	"os"
 	"strconv"
 	"strings"
@@ -64,15 +66,68 @@ func NewBuilder(opts BuilderOptions) *Builder {
 	streamTransport.ResponseHeaderTimeout = headerTimeout
 	syncTransport := http.DefaultTransport.(*http.Transport).Clone()
 	syncTransport.ResponseHeaderTimeout = headerTimeout
+	checkRedirect := func(req *http.Request, via []*http.Request) error {
+		if engine.HasSensitiveOutboundMedia(req.Context()) {
+			return http.ErrUseLastResponse
+		}
+		if len(via) > 0 && !sameCanonicalOrigin(via[len(via)-1].URL, req.URL) {
+			return http.ErrUseLastResponse
+		}
+		if len(via) >= 10 {
+			return errors.New("stopped after 10 redirects")
+		}
+		return nil
+	}
 	return &Builder{
-		credentials:     opts.Credentials,
-		browserEnabled:  opts.BrowserEnabled,
-		streamingClient: &http.Client{Transport: retryAfterTransport{base: streamTransport}},
+		credentials:    opts.Credentials,
+		browserEnabled: opts.BrowserEnabled,
+		streamingClient: &http.Client{
+			Transport:     retryAfterTransport{base: streamTransport},
+			CheckRedirect: checkRedirect,
+		},
 		nonStreamingClient: &http.Client{
-			Transport: retryAfterTransport{base: syncTransport},
-			Timeout:   max(15*time.Minute, headerTimeout),
+			Transport:     retryAfterTransport{base: syncTransport},
+			Timeout:       max(15*time.Minute, headerTimeout),
+			CheckRedirect: checkRedirect,
 		},
 	}
+}
+
+type streamRequestContextKey struct{}
+
+func withStreamRequest(ctx context.Context) context.Context {
+	return context.WithValue(ctx, streamRequestContextKey{}, true)
+}
+
+func isStreamRequest(ctx context.Context) bool {
+	if ctx == nil {
+		return false
+	}
+	v, _ := ctx.Value(streamRequestContextKey{}).(bool)
+	return v
+}
+
+func canonicalPort(scheme, port string) string {
+	if port != "" {
+		return port
+	}
+	switch strings.ToLower(scheme) {
+	case "https":
+		return "443"
+	case "http":
+		return "80"
+	default:
+		return ""
+	}
+}
+
+func sameCanonicalOrigin(a, b *url.URL) bool {
+	if a == nil || b == nil {
+		return false
+	}
+	return strings.EqualFold(a.Scheme, b.Scheme) &&
+		strings.EqualFold(strings.TrimSuffix(a.Hostname(), "."), strings.TrimSuffix(b.Hostname(), ".")) &&
+		canonicalPort(a.Scheme, a.Port()) == canonicalPort(b.Scheme, b.Port())
 }
 
 type traceTransport struct {
@@ -99,8 +154,120 @@ func (t retryAfterTransport) RoundTrip(req *http.Request) (*http.Response, error
 			body, unsafe := inspect429Body(resp)
 			engine.ObserveHTTP429Body(req.Context(), body, resp.Header.Get("Content-Type"), unsafe)
 		}
+		if err == nil {
+			if redactor := engine.SecretRedactorFromContext(
+				req.Context(),
+			); redactor != nil &&
+				redactor.HasSecrets() {
+				switch {
+				case resp.StatusCode >= http.StatusBadRequest:
+					scrubHTTPErrorBody(resp)
+				case resp.StatusCode == http.StatusOK && resp.Body != nil &&
+					(isStreamRequest(req.Context()) ||
+						strings.HasPrefix(strings.ToLower(resp.Header.Get("Content-Type")), "text/event-stream")):
+					resp.Body = newSSEErrorScrubbingReadCloser(resp.Body, redactor)
+				}
+			}
+		}
 	}
 	return resp, err
+}
+
+func scrubHTTPErrorBody(resp *http.Response) {
+	if resp == nil || resp.Body == nil {
+		return
+	}
+	original := resp.Body
+	body, _ := io.ReadAll(io.LimitReader(original, maxInspected429Body))
+	_ = original.Close()
+	safe := engine.SanitizedHTTPErrorBody(resp.StatusCode, resp.Header.Get("Content-Type"), body)
+	resp.Body = io.NopCloser(bytes.NewReader(safe))
+	resp.ContentLength = int64(len(safe))
+}
+
+// sseErrorScrubbingReadCloser inspects SSE data lines and non-SSE error lines on
+// HTTP 200 streams and scrubs error payloads before go-openai parses them into
+// stream.Recv errors or Eino callbacks.
+type sseErrorScrubbingReadCloser struct {
+	reader   *bufio.Reader
+	closer   io.Closer
+	redactor *engine.SecretRedactor
+	buf      []byte
+	eof      bool
+}
+
+func newSSEErrorScrubbingReadCloser(rc io.ReadCloser, redactor *engine.SecretRedactor) io.ReadCloser {
+	return &sseErrorScrubbingReadCloser{
+		reader:   bufio.NewReaderSize(rc, 16<<10),
+		closer:   rc,
+		redactor: redactor,
+	}
+}
+
+func (s *sseErrorScrubbingReadCloser) Read(p []byte) (int, error) {
+	for len(s.buf) == 0 {
+		if s.eof {
+			return 0, io.EOF
+		}
+		line, err := s.reader.ReadBytes('\n')
+		if len(line) > 0 {
+			s.buf = sanitizeSSEErrorLine(line, s.redactor)
+		}
+		if err != nil {
+			if errors.Is(err, io.EOF) {
+				s.eof = true
+				if len(s.buf) == 0 {
+					return 0, io.EOF
+				}
+				break
+			}
+			if len(s.buf) > 0 {
+				n := copy(p, s.buf)
+				s.buf = s.buf[n:]
+				return n, nil
+			}
+			return 0, err
+		}
+	}
+	n := copy(p, s.buf)
+	s.buf = s.buf[n:]
+	return n, nil
+}
+
+func (s *sseErrorScrubbingReadCloser) Close() error {
+	return s.closer.Close()
+}
+
+func sanitizeSSEErrorLine(line []byte, redactor *engine.SecretRedactor) []byte {
+	trimmed := bytes.TrimSpace(line)
+	if len(trimmed) == 0 {
+		return line
+	}
+	payload := trimmed
+	hasDataPrefix := bytes.HasPrefix(trimmed, []byte("data:"))
+	if hasDataPrefix {
+		payload = bytes.TrimSpace(trimmed[len("data:"):])
+	}
+	if len(payload) > 0 && payload[0] == '{' && bytes.Contains(payload, []byte(`"error"`)) {
+		var env struct {
+			Error json.RawMessage `json:"error"`
+		}
+		if json.Unmarshal(payload, &env) == nil && len(env.Error) > 0 &&
+			string(bytes.TrimSpace(env.Error)) != "null" {
+			const safeErr = `{"error":{"message":"upstream stream error","type":"api_error"}}`
+			if hasDataPrefix {
+				return []byte("data: " + safeErr + "\n")
+			}
+			return []byte(safeErr + "\n")
+		}
+	}
+	// Non-data lines (such as multi-line raw JSON error bodies on HTTP 200 without
+	// text/event-stream, or SSE event/id headers) are redacted before go-openai's
+	// errorAccumulator can surface them.
+	if !hasDataPrefix && redactor != nil {
+		return []byte(redactor.RedactString(string(line)))
+	}
+	return line
 }
 
 const maxInspected429Body = 64 * 1024
@@ -456,8 +623,25 @@ func (m *usageModel) Generate(
 	input []*schema.Message,
 	opts ...model.Option,
 ) (*schema.Message, error) {
-	opts = append(opts, openai.WithResponseMessageModifier(preserveUnknownUsage))
+	opts = append(
+		opts,
+		openai.WithRequestPayloadModifier(injectOutboundMedia),
+		openai.WithResponseMessageModifier(preserveAndRedactResponse),
+	)
 	return m.ToolCallingChatModel.Generate(ctx, input, opts...)
+}
+
+func (m *usageModel) Stream(
+	ctx context.Context,
+	input []*schema.Message,
+	opts ...model.Option,
+) (*schema.StreamReader[*schema.Message], error) {
+	ctx = withStreamRequest(ctx)
+	opts = append(opts, openai.WithRequestPayloadModifier(injectOutboundMedia))
+	if redactor := engine.SecretRedactorFromContext(ctx); redactor != nil && redactor.HasSecrets() {
+		opts = append(opts, openai.WithResponseChunkMessageModifier(newStreamChunkRedactor(redactor)))
+	}
+	return m.ToolCallingChatModel.Stream(ctx, input, opts...)
 }
 
 func (m *usageModel) WithTools(tools []*schema.ToolInfo) (model.ToolCallingChatModel, error) {
@@ -466,6 +650,399 @@ func (m *usageModel) WithTools(tools []*schema.ToolInfo) (model.ToolCallingChatM
 		return nil, err
 	}
 	return &usageModel{ToolCallingChatModel: bound}, nil
+}
+
+func preserveAndRedactResponse(ctx context.Context, message *schema.Message, body []byte) (*schema.Message, error) {
+	msg, err := preserveUnknownUsage(ctx, message, body)
+	if err != nil {
+		return nil, err
+	}
+	if redactor := engine.SecretRedactorFromContext(ctx); redactor != nil {
+		redactor.RedactMessageInPlace(msg)
+	}
+	return msg, nil
+}
+
+func newStreamChunkRedactor(
+	redactor *engine.SecretRedactor,
+) func(context.Context, *schema.Message, []byte, bool) (*schema.Message, error) {
+	contentSR := engine.NewStreamingRedactor(redactor)
+	reasoningSR := engine.NewStreamingRedactor(redactor)
+	toolArgSR := make(map[int]*engine.StreamingRedactor)
+	var toolOrder []int
+
+	return func(_ context.Context, msg *schema.Message, _ []byte, end bool) (*schema.Message, error) {
+		if end {
+			flushedContent := contentSR.Flush()
+			flushedReasoning := reasoningSR.Flush()
+			var flushedCalls []schema.ToolCall
+			for _, idx := range toolOrder {
+				if args := toolArgSR[idx].Flush(); args != "" {
+					idxCopy := idx
+					flushedCalls = append(flushedCalls, schema.ToolCall{
+						Index:    &idxCopy,
+						Function: schema.FunctionCall{Arguments: args},
+					})
+				}
+			}
+			if msg == nil {
+				if flushedContent == "" && flushedReasoning == "" && len(flushedCalls) == 0 {
+					return nil, nil
+				}
+				msg = &schema.Message{Role: schema.Assistant}
+			} else {
+				redactor.RedactMessageInPlace(msg)
+			}
+			if flushedContent != "" {
+				msg.Content += flushedContent
+			}
+			if flushedReasoning != "" {
+				msg.ReasoningContent += flushedReasoning
+				if msg.Extra == nil {
+					msg.Extra = make(map[string]any, 1)
+				}
+				existing, _ := msg.Extra["reasoning-content"].(string)
+				msg.Extra["reasoning-content"] = existing + flushedReasoning
+			}
+			if len(flushedCalls) > 0 {
+				msg.ToolCalls = append(msg.ToolCalls, flushedCalls...)
+			}
+			return msg, nil
+		}
+		if msg == nil {
+			return nil, nil
+		}
+		if msg.Name != "" {
+			msg.Name = redactor.RedactString(msg.Name)
+		}
+		if msg.ToolCallID != "" {
+			msg.ToolCallID = redactor.RedactString(msg.ToolCallID)
+		}
+		if msg.ResponseMeta != nil {
+			scrubbedReason := redactor.RedactString(msg.ResponseMeta.FinishReason)
+			dropLogProbs := msg.ResponseMeta.LogProbs != nil && redactor.HasSecrets()
+			if scrubbedReason != msg.ResponseMeta.FinishReason || dropLogProbs {
+				metaCopy := *msg.ResponseMeta
+				metaCopy.FinishReason = scrubbedReason
+				if dropLogProbs {
+					metaCopy.LogProbs = nil
+				}
+				msg.ResponseMeta = &metaCopy
+			}
+		}
+		if msg.Content != "" {
+			msg.Content = contentSR.Write(msg.Content)
+		}
+		rawReasoning := msg.ReasoningContent
+		if rawReasoning == "" && msg.Extra != nil {
+			rawReasoning, _ = msg.Extra["reasoning-content"].(string)
+		}
+		if rawReasoning != "" {
+			scrubbed := reasoningSR.Write(rawReasoning)
+			msg.ReasoningContent = scrubbed
+			if msg.Extra != nil {
+				msg.Extra["reasoning-content"] = scrubbed
+			}
+		}
+		if len(msg.ToolCalls) > 0 {
+			calls := make([]schema.ToolCall, len(msg.ToolCalls))
+			for i, tc := range msg.ToolCalls {
+				if tc.ID != "" {
+					tc.ID = redactor.RedactString(tc.ID)
+				}
+				if tc.Function.Name != "" {
+					tc.Function.Name = redactor.RedactString(tc.Function.Name)
+				}
+				if tc.Function.Arguments != "" {
+					idx := i
+					if tc.Index != nil {
+						idx = *tc.Index
+					}
+					sr, ok := toolArgSR[idx]
+					if !ok {
+						sr = engine.NewStreamingRedactor(redactor)
+						toolArgSR[idx] = sr
+						toolOrder = append(toolOrder, idx)
+					}
+					tc.Function.Arguments = sr.Write(tc.Function.Arguments)
+				}
+				calls[i] = tc
+			}
+			msg.ToolCalls = calls
+		}
+		if len(msg.Extra) > 0 {
+			// Scrub any non-reasoning Extra fields (e.g. SSE id) while keeping buffered reasoning-content.
+			savedRC, hasRC := msg.Extra["reasoning-content"]
+			tmp := &schema.Message{Extra: msg.Extra}
+			redactor.RedactMessageInPlace(tmp)
+			msg.Extra = tmp.Extra
+			if hasRC {
+				msg.Extra["reasoning-content"] = savedRC
+			}
+		}
+		return msg, nil
+	}
+}
+
+func injectOutboundMedia(ctx context.Context, _ []*schema.Message, rawBody []byte) ([]byte, error) {
+	outbound := engine.OutboundMediaFromContext(ctx)
+	if outbound == nil || len(outbound.Slots) == 0 {
+		return rawBody, nil
+	}
+	if outbound.Nonce == "" {
+		return nil, errors.New("outbound media missing dispatch nonce")
+	}
+	expectedPrefix := engine.AttachmentSlotPrefix + outbound.Nonce + ":"
+	var payload map[string]json.RawMessage
+	if err := json.Unmarshal(rawBody, &payload); err != nil {
+		return nil, fmt.Errorf("decode outbound model request: %w", err)
+	}
+	var messages []map[string]json.RawMessage
+	if err := json.Unmarshal(payload["messages"], &messages); err != nil {
+		return nil, fmt.Errorf("decode outbound model messages: %w", err)
+	}
+
+	partsByMsg := make(map[int][]json.RawMessage)
+	seen := make(map[[2]int]struct{}, len(outbound.Slots))
+	for _, slot := range outbound.Slots {
+		if !strings.HasPrefix(slot.Placeholder, expectedPrefix) {
+			return nil, errors.New("outbound media placeholder does not match current dispatch nonce")
+		}
+		key := [2]int{slot.MessageIndex, slot.PartIndex}
+		if _, dup := seen[key]; dup {
+			return nil, errors.New("duplicate outbound media slot")
+		}
+		seen[key] = struct{}{}
+		if slot.MessageIndex < 0 || slot.MessageIndex >= len(messages) {
+			return nil, errors.New("outbound media message index out of range")
+		}
+		var role string
+		if err := json.Unmarshal(messages[slot.MessageIndex]["role"], &role); err != nil || role != "user" {
+			return nil, errors.New("outbound media slot must target a user message")
+		}
+		parts, ok := partsByMsg[slot.MessageIndex]
+		if !ok {
+			if err := json.Unmarshal(messages[slot.MessageIndex]["content"], &parts); err != nil {
+				return nil, fmt.Errorf("decode outbound user content parts: %w", err)
+			}
+			partsByMsg[slot.MessageIndex] = parts
+		}
+		if slot.PartIndex < 0 || slot.PartIndex >= len(parts) {
+			return nil, errors.New("outbound media part index out of range")
+		}
+		var existing struct {
+			Type string `json:"type"`
+			Text string `json:"text"`
+		}
+		if err := json.Unmarshal(parts[slot.PartIndex], &existing); err != nil ||
+			existing.Type != "text" || existing.Text != slot.Placeholder {
+			return nil, errors.New("outbound media placeholder mismatch")
+		}
+	}
+
+	type spliceOp struct {
+		start int
+		end   int
+		slot  engine.OutboundMediaPart
+	}
+	ops := make([]spliceOp, 0, len(outbound.Slots))
+	canSplice := true
+	totalDelta := 0
+	for _, slot := range outbound.Slots {
+		partSize, err := outboundMediaPartSize(slot)
+		if err != nil {
+			return nil, err
+		}
+		if canSplice {
+			origPart := partsByMsg[slot.MessageIndex][slot.PartIndex]
+			idx := bytes.Index(rawBody, origPart)
+			if idx >= 0 && !bytes.Contains(rawBody[idx+len(origPart):], origPart) {
+				ops = append(ops, spliceOp{start: idx, end: idx + len(origPart), slot: slot})
+				totalDelta += partSize - len(origPart)
+			} else {
+				canSplice = false
+			}
+		}
+	}
+	if canSplice && len(ops) == len(outbound.Slots) {
+		for i := 1; i < len(ops); i++ {
+			for j := i; j > 0 && ops[j].start < ops[j-1].start; j-- {
+				ops[j], ops[j-1] = ops[j-1], ops[j]
+			}
+		}
+		overlap := false
+		for i := 1; i < len(ops); i++ {
+			if ops[i].start < ops[i-1].end {
+				overlap = true
+				break
+			}
+		}
+		if !overlap {
+			var out bytes.Buffer
+			out.Grow(max(len(rawBody)+totalDelta, len(rawBody)))
+			pos := 0
+			for _, op := range ops {
+				out.Write(rawBody[pos:op.start])
+				if err := writeOutboundMediaPart(&out, op.slot); err != nil {
+					return nil, err
+				}
+				pos = op.end
+			}
+			out.Write(rawBody[pos:])
+			result := out.Bytes()
+			if bytes.Contains(result, []byte(outbound.Nonce)) {
+				return nil, errors.New("unreplaced outbound media placeholder remained")
+			}
+			return result, nil
+		}
+	}
+
+	for _, slot := range outbound.Slots {
+		wirePart, err := marshalOutboundMediaPart(slot)
+		if err != nil {
+			return nil, err
+		}
+		partsByMsg[slot.MessageIndex][slot.PartIndex] = wirePart
+	}
+	for msgIdx, parts := range partsByMsg {
+		encoded, err := json.Marshal(parts)
+		if err != nil {
+			return nil, err
+		}
+		messages[msgIdx]["content"] = encoded
+	}
+	encodedMessages, err := json.Marshal(messages)
+	if err != nil {
+		return nil, err
+	}
+	if bytes.Contains(encodedMessages, []byte(outbound.Nonce)) {
+		return nil, errors.New("unreplaced outbound media placeholder remained")
+	}
+	payload["messages"] = encodedMessages
+	var out bytes.Buffer
+	enc := json.NewEncoder(&out)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(payload); err != nil {
+		return nil, err
+	}
+	return bytes.TrimSuffix(out.Bytes(), []byte("\n")), nil
+}
+
+func outboundMediaPartSize(slot engine.OutboundMediaPart) (int, error) {
+	switch slot.Kind {
+	case "image":
+		target := slot.URL
+		if target == "" {
+			target = slot.DataURI
+		}
+		if target == "" {
+			return 0, errors.New("empty outbound image payload")
+		}
+		return len(target) + 48, nil
+	case "video":
+		target := slot.URL
+		if target == "" {
+			target = slot.DataURI
+		}
+		if target == "" {
+			return 0, errors.New("empty outbound video payload")
+		}
+		return len(target) + 48, nil
+	case "pdf":
+		if slot.DataURI == "" || slot.Filename == "" {
+			return 0, errors.New("empty outbound PDF payload")
+		}
+		return len(slot.Filename) + len(slot.DataURI) + 64, nil
+	default:
+		return 0, fmt.Errorf("unsupported outbound media kind %q", slot.Kind)
+	}
+}
+
+func writeJSONString(buf *bytes.Buffer, s string) error {
+	needsEscape := false
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c < 0x20 || c >= 0x80 || c == '"' || c == '\\' {
+			needsEscape = true
+			break
+		}
+	}
+	if !needsEscape {
+		buf.WriteByte('"')
+		buf.WriteString(s)
+		buf.WriteByte('"')
+		return nil
+	}
+	var tmp bytes.Buffer
+	enc := json.NewEncoder(&tmp)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(s); err != nil {
+		return err
+	}
+	buf.Write(bytes.TrimSuffix(tmp.Bytes(), []byte("\n")))
+	return nil
+}
+
+func writeOutboundMediaPart(buf *bytes.Buffer, slot engine.OutboundMediaPart) error {
+	switch slot.Kind {
+	case "image":
+		target := slot.URL
+		if target == "" {
+			target = slot.DataURI
+		}
+		if target == "" {
+			return errors.New("empty outbound image payload")
+		}
+		buf.WriteString(`{"type":"image_url","image_url":{"url":`)
+		if err := writeJSONString(buf, target); err != nil {
+			return err
+		}
+		buf.WriteString(`}}`)
+		return nil
+	case "video":
+		target := slot.URL
+		if target == "" {
+			target = slot.DataURI
+		}
+		if target == "" {
+			return errors.New("empty outbound video payload")
+		}
+		buf.WriteString(`{"type":"video_url","video_url":{"url":`)
+		if err := writeJSONString(buf, target); err != nil {
+			return err
+		}
+		buf.WriteString(`}}`)
+		return nil
+	case "pdf":
+		if slot.DataURI == "" || slot.Filename == "" {
+			return errors.New("empty outbound PDF payload")
+		}
+		buf.WriteString(`{"type":"file","file":{"filename":`)
+		if err := writeJSONString(buf, slot.Filename); err != nil {
+			return err
+		}
+		buf.WriteString(`,"file_data":`)
+		if err := writeJSONString(buf, slot.DataURI); err != nil {
+			return err
+		}
+		buf.WriteString(`}}`)
+		return nil
+	default:
+		return fmt.Errorf("unsupported outbound media kind %q", slot.Kind)
+	}
+}
+
+func marshalOutboundMediaPart(slot engine.OutboundMediaPart) (json.RawMessage, error) {
+	size, err := outboundMediaPartSize(slot)
+	if err != nil {
+		return nil, err
+	}
+	var buf bytes.Buffer
+	buf.Grow(size)
+	if err := writeOutboundMediaPart(&buf, slot); err != nil {
+		return nil, err
+	}
+	return buf.Bytes(), nil
 }
 
 func preserveUnknownUsage(_ context.Context, message *schema.Message, body []byte) (*schema.Message, error) {

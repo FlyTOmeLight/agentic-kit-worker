@@ -327,10 +327,27 @@ func (p ModelRetryPolicy) sleep(ctx context.Context, delay time.Duration) error 
 	}
 }
 
+type zeroConsumptionError struct {
+	kind   string
+	reason zeroConsumption
+	cause  error
+}
+
+func (e *zeroConsumptionError) Error() string {
+	return fmt.Sprintf("%s request rejected with zero consumption (%s): %v", e.kind, e.reason, e.cause)
+}
+
+func (e *zeroConsumptionError) Unwrap() error { return e.cause }
+
 // retryModel keeps the durable marker clear through backoff and the budget
 // check. The next request may start only after the same marker is saved again.
 func (s *execution) retryModel(
-	ctx context.Context, retry int, reason zeroConsumption, retryAfter time.Duration, callErr error,
+	ctx context.Context,
+	retry int,
+	reason zeroConsumption,
+	retryAfter time.Duration,
+	callErr error,
+	beforeRestore ...func(context.Context) error,
 ) error {
 	marker := s.state.InflightModel
 	s.state.InflightModel = nil
@@ -342,7 +359,7 @@ func (s *execution) retryModel(
 				Inc()
 		}
 		s.retry = false
-		return fmt.Errorf("%s request rejected with zero consumption (%s): %w", marker.Kind, reason, callErr)
+		return &zeroConsumptionError{kind: marker.Kind, reason: reason, cause: callErr}
 	}
 	delay, local := s.modelRetry.delay(retry, retryAfter)
 	if !local {
@@ -352,7 +369,7 @@ func (s *execution) retryModel(
 		}
 		s.retry = true
 		s.retryDelay = delay
-		return fmt.Errorf("%s request rejected with zero consumption (%s): %w", marker.Kind, reason, callErr)
+		return &zeroConsumptionError{kind: marker.Kind, reason: reason, cause: callErr}
 	}
 	now, err := s.dbNow(ctx)
 	if err != nil {
@@ -386,7 +403,7 @@ func (s *execution) retryModel(
 		"delay",
 		delay,
 		"err",
-		callErr,
+		s.redactor.RedactError(callErr),
 	)
 	sleepErr := s.modelRetry.sleep(ctx, delay)
 	if ctx.Err() != nil {
@@ -397,6 +414,13 @@ func (s *execution) retryModel(
 	}
 	if err := s.store.CheckUsageBudget(ctx, s.run.Lease()); err != nil {
 		return err
+	}
+	for _, fn := range beforeRestore {
+		if fn != nil {
+			if err := fn(ctx); err != nil {
+				return err
+			}
+		}
 	}
 	s.state.InflightModel = marker
 	s.state.ModelRetryNotBefore = nil

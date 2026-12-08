@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"net/http"
 	"time"
 
 	"github.com/FlyTOmeLight/agentic-kit-api/pkg/contextbuilder"
@@ -76,6 +77,12 @@ type execution struct {
 	toolError                error
 	summarizer               Summarizer
 	skillReader              SkillReader
+	attachmentAccessor       AttachmentAccessor
+	attachmentsPolicy        AttachmentsPolicy
+	pdfValidator             PDFValidator
+	publicPDFClient          *http.Client
+	attachments              *attachmentCache
+	redactor                 *SecretRedactor
 	compactionMaxBytes       int
 	streamFirstChunkTimeout  time.Duration
 	streamIdleTimeout        time.Duration
@@ -98,7 +105,7 @@ func (s *execution) fail(ctx context.Context, err error) error {
 	return s.store.CommitBoundary(ctx, s.run.Lease(), durable.Boundary{
 		Kind:   durable.BoundaryFail,
 		State:  s.encode(),
-		Detail: err.Error(),
+		Detail: s.redactor.RedactError(err),
 	})
 }
 
@@ -109,7 +116,7 @@ func (s *execution) block(ctx context.Context, detail string) error {
 	return s.store.CommitBoundary(ctx, s.run.Lease(), durable.Boundary{
 		Kind:   durable.BoundaryBlock,
 		State:  s.encode(),
-		Detail: detail,
+		Detail: s.redactor.RedactString(detail),
 	})
 }
 

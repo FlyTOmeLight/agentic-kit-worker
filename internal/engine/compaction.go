@@ -123,7 +123,7 @@ func (s *execution) compactContext(
 		if err := s.store.SaveState(ctx, s.run.Lease(), s.encode()); err != nil {
 			return projection, err
 		}
-		return projection, s.store.RecordCompactionFailure(ctx, s.run.Lease(), soft.Error())
+		return projection, s.store.RecordCompactionFailure(ctx, s.run.Lease(), s.redactor.RedactError(soft))
 	}
 	s.state.SummaryConsecutiveFailures = 0
 	// Save pins before advancing the boundary. A worker lost between these
@@ -144,6 +144,7 @@ func (s *execution) compactContext(
 		(s.state.CompactedSkillPin == nil || latestSkillPin.Seq > s.state.CompactedSkillPin.Seq) {
 		s.state.CompactedSkillPin = latestSkillPin
 	}
+	summary = s.redactor.RedactString(summary)
 	persistCtx, persistCancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
 	defer persistCancel()
 	if err := s.store.SaveState(persistCtx, s.run.Lease(), s.encode()); err != nil {
@@ -232,6 +233,8 @@ func (m summaryMeasure) divide(n int64) summaryMeasure {
 }
 
 type summaryFailure struct{ error }
+
+func (e *summaryFailure) Unwrap() error { return e.error }
 
 func (s *execution) summarizeChunks(
 	ctx context.Context, budget contextbuilder.Budget, counter contextbuilder.Counter,
@@ -452,7 +455,7 @@ func (s *execution) summarizeChunk(
 		s.state.InflightModel = nil
 		if validatedSummary != "" {
 			progress := nextProgress
-			progress.Summary = validatedSummary
+			progress.Summary = s.redactor.RedactString(validatedSummary)
 			s.state.SummaryProgress = &progress
 		}
 		usageErr = s.store.RecordUsageWithCost(
@@ -480,6 +483,7 @@ func (s *execution) summarizeChunk(
 		summaryCtx, cancel := context.WithTimeout(ctx, 2*time.Minute)
 		var callCtx context.Context
 		callCtx, observed = observeModelAttempt(summaryCtx)
+		callCtx = WithSecretRedactor(callCtx, s.redactor)
 		summary, err = s.summarizer.Summarize(callCtx, request)
 		callCtxErr := summaryCtx.Err()
 		cancel()
@@ -524,7 +528,7 @@ func (s *execution) summarizeChunk(
 			ctx,
 			s.run.Lease(),
 			overflowAttempt,
-			err.Error(),
+			s.redactor.RedactError(err),
 			s.encode(),
 		); saveErr != nil {
 			s.state.InflightModel = marker
@@ -542,5 +546,5 @@ func (s *execution) summarizeChunk(
 	if err != nil {
 		return "", false, &summaryFailure{error: err}
 	}
-	return summary, false, nil
+	return s.redactor.RedactString(summary), false, nil
 }
