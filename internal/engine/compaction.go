@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -24,6 +25,7 @@ type SummaryInput struct {
 	Spec            durable.Spec
 	PreviousSummary string
 	Messages        []durable.Message
+	Steers          []string
 	MaxOutputTokens int
 	RecordUsage     func(ctx context.Context, usage *schema.TokenUsage, tokens int64, validatedSummary string) error
 }
@@ -74,6 +76,7 @@ func (s *execution) compactContext(
 		}
 	}
 
+	historicalCount := len(head)
 	cut := compactionCut(rows, counter, reactiveAttempt, targetTokens, targetBytes)
 	firstKept := rows[len(rows)-1].Seq + 1
 	if cut < len(rows) {
@@ -106,7 +109,19 @@ func (s *execution) compactContext(
 	if len(head) == 0 && (summary == "" || projection.Summary != "") {
 		return projection, nil
 	}
-	summary, err := s.summarizeChunks(ctx, snapshot.Budget, counter, summary, head)
+	// Keep the unqualified messages available for existing progress digests.
+	messagePrefix := s.run.ID + ":"
+	summaryHead := slices.Clone(head)
+	for i := historicalCount; i < len(summaryHead); i++ {
+		message := &summaryHead[i]
+		message.ToolCallID = qualifySummaryStepID(messagePrefix, message.ToolCallID)
+		message.ToolCalls = slices.Clone(message.ToolCalls)
+		for j := range message.ToolCalls {
+			call := &message.ToolCalls[j]
+			call.ID = qualifySummaryStepID(messagePrefix, call.ID)
+		}
+	}
+	summary, err := s.summarizeChunks(ctx, snapshot.Budget, counter, summary, summaryHead, head)
 	if err != nil {
 		if ctx.Err() != nil {
 			return projection, ctx.Err()
@@ -156,6 +171,13 @@ func (s *execution) compactContext(
 	s.state.SummaryProgress = nil
 	s.run.CompactedSummary, s.run.FirstKeptSeq = summary, firstKept
 	return durable.ContextProjection{Summary: summary, FirstKeptSeq: firstKept, Messages: rows[cut:]}, nil
+}
+
+func qualifySummaryStepID(prefix, id string) string {
+	if id == "" || strings.HasPrefix(id, prefix) {
+		return id
+	}
+	return prefix + id
 }
 
 // Cut only at assistant boundaries with no pending tool results. Always retain
@@ -210,7 +232,11 @@ type summaryMeasure struct {
 }
 
 func measureSummary(counter contextbuilder.Counter, text string) summaryMeasure {
-	return summaryMeasure{tokens: counter.Count(text), bytes: int64(len(text))}
+	size := summaryMeasure{bytes: int64(len(text))}
+	if counter != nil {
+		size.tokens = counter.Count(text)
+	}
+	return size
 }
 
 func (m *summaryMeasure) add(n summaryMeasure) {
@@ -238,7 +264,7 @@ func (e *summaryFailure) Unwrap() error { return e.error }
 
 func (s *execution) summarizeChunks(
 	ctx context.Context, budget contextbuilder.Budget, counter contextbuilder.Counter,
-	previous string, messages []durable.Message,
+	previous string, messages, originalMessages []durable.Message,
 ) (string, error) {
 	limit := summaryMeasure{tokens: budget.InputTokenLimit(), bytes: budget.InputByteLimit()}
 	if limit.tokens == 0 && limit.bytes == 0 {
@@ -248,7 +274,7 @@ func (s *execution) summarizeChunks(
 	if budget.OutputReserve > 0 {
 		maxOutput = int(min(int64(maxOutput), budget.OutputReserve))
 	}
-	request := SummaryInput{Spec: s.run.Spec, MaxOutputTokens: maxOutput}
+	request := SummaryInput{Spec: s.run.Spec, PreviousSummary: previous, MaxOutputTokens: maxOutput}
 	request.Spec.Query = capRunes(request.Spec.Query, 8000)
 	// Leave one fifth of the window for the summary instructions and
 	// message framing, with a minimum allowance for the fixed prompt.
@@ -259,15 +285,24 @@ func (s *execution) summarizeChunks(
 	if chunkLimit.bytes > 0 {
 		chunkLimit.bytes -= max(1024, chunkLimit.bytes/5)
 	}
-	request.PreviousSummary = previous
-	input, err := json.Marshal(struct {
-		Previous string
-		Messages []durable.Message
-	}{Previous: previous, Messages: messages})
+	// Choose a stable set for the progress digest. Later chunks and provider
+	// retries may narrow it as the previous summary and available window change.
+	steers := fitSummarySteers(counter, chunkLimit, request, boundedSummarySteers(s.state.Steers))
+	if len(steers) > 0 && len(messages) > 0 {
+		request.Steers = steers
+		if _, _, err := summaryChunk(
+			counter,
+			chunkLimit,
+			request,
+			[]summaryRecord{{message: messages[0]}},
+		); err != nil {
+			steers = nil
+		}
+	}
+	digest, err := summaryInputDigest(previous, messages, originalMessages, steers)
 	if err != nil {
 		return "", err
 	}
-	digest := durable.Hash(input)
 	consumed := 0
 	fragment := ""
 	if progress := s.state.SummaryProgress; progress != nil {
@@ -288,14 +323,6 @@ func (s *execution) summarizeChunks(
 			error: errors.New("summary input window cannot fit the summary instructions"),
 		}
 	}
-	if len(messages) == 0 {
-		// A frozen base summary can itself need compression.
-		if _, _, err := summaryChunk(counter, chunkLimit, request, nil); err != nil {
-			return "", &summaryFailure{error: err}
-		}
-		result, _, err := s.summarizeChunk(ctx, request, 1, SummaryProgress{InputDigest: digest})
-		return result, err
-	}
 	records := make([]summaryRecord, len(messages)-consumed)
 	for i, message := range messages[consumed:] {
 		records[i].message = message
@@ -304,8 +331,15 @@ func (s *execution) summarizeChunks(
 		records[0] = newSummaryFragment(records[0].message, fragment)
 	}
 	attempt := 1
-	for len(records) > 0 {
+	for {
+		request.Steers = fitSummarySteers(counter, chunkLimit, request, steers)
 		chunk, rest, err := summaryChunk(counter, chunkLimit, request, records)
+		if err != nil && len(request.Steers) > 0 {
+			// Even the smallest message fragment takes space for its envelope.
+			// Preserve the message when that envelope uses up the remaining room.
+			request.Steers = nil
+			chunk, rest, err = summaryChunk(counter, chunkLimit, request, records)
+		}
 		if err != nil {
 			return "", &summaryFailure{error: err}
 		}
@@ -315,18 +349,93 @@ func (s *execution) summarizeChunks(
 			nextProgress.RemainingFragment = rest[0].fragment
 		}
 		next, rejected, err := s.summarizeChunk(ctx, request, attempt, nextProgress)
-		if rejected && attempt < 3 {
+		if len(messages) > 0 && rejected && attempt < 3 {
 			attempt++
 			chunkLimit = chunkLimit.divide(2)
 			continue
 		}
-		if err != nil {
-			return "", err
+		if err != nil || len(rest) == 0 {
+			return next, err
 		}
 		request.PreviousSummary, records = next, rest
 		attempt = 1
 	}
-	return request.PreviousSummary, nil
+}
+
+func summaryInputDigest(
+	previous string,
+	messages, originalMessages []durable.Message,
+	steers []string,
+) (string, error) {
+	digestMessages := messages
+	if len(steers) == 0 {
+		digestMessages = originalMessages
+	}
+	input, err := json.Marshal(struct {
+		Previous string
+		Messages []durable.Message
+		Steers   []string `json:",omitempty"`
+	}{Previous: previous, Messages: digestMessages, Steers: steers})
+	if err != nil {
+		return "", err
+	}
+	return durable.Hash(input), nil
+}
+
+func boundedSummarySteers(steers []string) []string {
+	var bounded []string
+	for i := len(steers) - 1; i >= 0 && len(bounded) < 10; i-- {
+		if steer := steers[i]; strings.TrimSpace(steer) != "" {
+			bounded = append(bounded, capRunes(steer, 2000))
+		}
+	}
+	slices.Reverse(bounded)
+	return bounded
+}
+
+// Give steering at most a quarter of the room after the task and prior summary.
+// Select the latest entries first and present them in chronological order.
+func fitSummarySteers(
+	counter contextbuilder.Counter,
+	limit summaryMeasure,
+	request SummaryInput,
+	steers []string,
+) []string {
+	if len(steers) == 0 {
+		return nil
+	}
+	request.Steers = nil
+	base := measureSummary(counter, string(summaryPayloadBase(request)))
+	if !base.fits(limit) {
+		return nil
+	}
+	if limit.tokens > 0 {
+		limit.tokens = base.tokens + (limit.tokens-base.tokens)/4
+	}
+	if limit.bytes > 0 {
+		limit.bytes = base.bytes + (limit.bytes-base.bytes)/4
+	}
+	fits := func() bool {
+		return measureSummary(counter, string(summaryPayloadBase(request))).fits(limit)
+	}
+	for i := len(steers) - 1; i >= 0; i-- {
+		steer := steers[i]
+		request.Steers = slices.Insert(request.Steers, 0, steer)
+		if fits() {
+			continue
+		}
+		runes := []rune(steer)
+		end := sort.Search(len(runes), func(n int) bool {
+			request.Steers[0] = string(runes[:n+1])
+			return !fits()
+		})
+		if end == 0 {
+			return request.Steers[1:]
+		}
+		request.Steers[0] = string(runes[:end])
+		break
+	}
+	return request.Steers
 }
 
 type summaryRecord struct {
@@ -343,17 +452,28 @@ func newSummaryFragment(message durable.Message, fragment string) summaryRecord 
 	}
 }
 
+func summaryPayloadBase(request SummaryInput) []byte {
+	base, _ := json.Marshal(struct {
+		Task            string   `json:"task"`
+		PreviousSummary string   `json:"previousSummary"`
+		Messages        []int    `json:"messages"`
+		Steers          []string `json:"steers,omitempty"`
+	}{
+		Task:            request.Spec.Query,
+		PreviousSummary: request.PreviousSummary,
+		Messages:        []int{},
+		Steers:          request.Steers,
+	})
+	return base
+}
+
 func summaryChunk(
 	counter contextbuilder.Counter, limit summaryMeasure, request SummaryInput, records []summaryRecord,
 ) (chunk []durable.Message, rest []summaryRecord, err error) {
-	base, _ := json.Marshal(struct {
-		Task            string `json:"task"`
-		PreviousSummary string `json:"previousSummary"`
-		Messages        []int  `json:"messages"`
-	}{Task: request.Spec.Query, PreviousSummary: request.PreviousSummary, Messages: []int{}})
+	base := summaryPayloadBase(request)
 	size := measureSummary(counter, string(base))
 	if !size.fits(limit) {
-		return nil, nil, errors.New("task and previous summary exceed the summary input window")
+		return nil, nil, errors.New("task, previous summary and steers exceed the summary input window")
 	}
 	for i, record := range records {
 		message := record.message

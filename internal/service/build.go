@@ -88,6 +88,7 @@ func Build(ctx context.Context, runtime *app.Runtime, cfg *config.Config) error 
 			return clientErr
 		}
 		executionEngine.SkillReader = engine.HTTPSkillReader{Client: cpClient.Executions}
+		executionEngine.MemoryProposer = engine.HTTPMemoryProposer{Client: cpClient}
 		executionEngine.AttachmentAccessor = engine.HTTPAttachmentAccessor{Client: cpClient.Executions}
 		svc.closers = append(svc.closers, cpClient.Close)
 	}

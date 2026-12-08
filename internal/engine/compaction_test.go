@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/FlyTOmeLight/agentic-kit-api/pkg/contextbuilder"
 	"github.com/FlyTOmeLight/agentic-kit-api/pkg/durable"
 	"github.com/cloudwego/eino/components/model"
 	"github.com/cloudwego/eino/schema"
@@ -132,8 +133,12 @@ func TestCompactionProjectionCompletes(t *testing.T) {
 		if summaries > 1 {
 			previous = "Confirmed facts: first batch completed; continue lookup."
 		}
+		firstID := fmt.Sprintf("%s:turn_%d_tool_0", run.ID, summaries)
+		secondID := fmt.Sprintf("%s:turn_%d_tool_1", run.ID, summaries)
 		if input.PreviousSummary != previous || len(input.Messages) != 3 ||
-			input.Messages[0].ToolCalls[0].ID != fmt.Sprintf("turn_%d_tool_0", summaries) {
+			len(input.Messages[0].ToolCalls) != 2 || input.Messages[0].ToolCalls[0].ID != firstID ||
+			input.Messages[0].ToolCalls[1].ID != secondID ||
+			input.Messages[1].ToolCallID != firstID || input.Messages[2].ToolCallID != secondID {
 			return "", fmt.Errorf("unexpected summary prefix: %+v", input)
 		}
 		const summary = "Confirmed facts: first batch completed; continue lookup."
@@ -210,6 +215,17 @@ func TestCompactionProjectionCompletes(t *testing.T) {
 	}
 	if savedState.SummaryCalls != 2 || savedState.InflightModel != nil {
 		t.Fatalf("saved state: summaryCalls=%d inflight=%v", savedState.SummaryCalls, savedState.InflightModel)
+	}
+	if strings.Contains(string(savedState.Checkpoint), run.ID+":turn_") {
+		t.Fatal("summary IDs leaked into the Eino checkpoint")
+	}
+	var stored []string
+	if err := store.DB().Table("agent_message").Where("run_id = ? AND kind = 'Tool'", run.ID).
+		Order("seq").Pluck("message->>'toolCallID'", &stored).Error; err != nil {
+		t.Fatal(err)
+	}
+	if len(stored) != 6 || stored[0] != "turn_1_tool_0" || stored[1] != "turn_1_tool_1" {
+		t.Fatalf("summary IDs replaced original stored IDs: %v", stored)
 	}
 	if saved.Output != "recovered with summary" || toolCalls != 6 || summaries != 2 || modelCalls != 4 {
 		t.Fatalf(
@@ -962,7 +978,7 @@ func TestCompactionMergesPreviousSummaryAndPreservesModelFields(t *testing.T) {
 			previous = fmt.Sprintf("summary-%d", summaries-1)
 		}
 		if input.PreviousSummary != previous || len(input.Messages) != 2 ||
-			input.Messages[0].ToolCalls[0].ID != fmt.Sprintf("turn_%d_tool_0", summaries) {
+			input.Messages[0].ToolCalls[0].ID != fmt.Sprintf("%s:turn_%d_tool_0", run.ID, summaries) {
 			return "", fmt.Errorf("incorrect incremental summary: %+v", input)
 		}
 		summary := fmt.Sprintf("summary-%d", summaries)
@@ -1004,5 +1020,111 @@ func TestCompactionMergesPreviousSummaryAndPreservesModelFields(t *testing.T) {
 	if err != nil || saved.Status != durable.Completed || summaries != 4 ||
 		saved.CompactedSummary != "summary-4" || saved.FirstKeptSeq != 10 {
 		t.Fatalf("saved=%+v summaries=%d error=%v", saved, summaries, err)
+	}
+}
+
+func TestCompactionMakesFirstChunkWithLongSteersInSmallWindow(t *testing.T) {
+	for _, withSteers := range []bool{false, true} {
+		t.Run(fmt.Sprintf("steers=%t", withSteers), func(t *testing.T) {
+			store, _ := testDB(t)
+			config := durable.AgentConfig{
+				Model:    subAgentModelSpec("compaction", "http://localhost/v1"),
+				MaxTurns: 4,
+			}
+			session, _ := completeHistoryFixture(t, store, config)
+			run := acceptHistoryTurn(t, store, session, config)
+			claim := claimSubAgentRun(t, store, run.ID)
+			frozen := claim.ContextSnapshot
+			snapshot, err := contextbuilder.DecodeSnapshot(contextbuilder.Envelope{
+				Format:        frozen.Format,
+				PolicyVersion: frozen.PolicyVersion,
+				Digest:        frozen.Digest,
+				Payload:       frozen.Payload,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			// Account for both history tools in the main call while keeping the
+			// summarizer's input window too small for unbounded steering.
+			snapshot.Budget.MaxInputBytes = 8288
+			env, err := contextbuilder.EncodeSnapshot(snapshot)
+			if err != nil {
+				t.Fatal(err)
+			}
+			claim.ContextSnapshot = durable.ContextSnapshot{
+				Format:        env.Format,
+				PolicyVersion: env.PolicyVersion,
+				Digest:        env.Digest,
+				Payload:       env.Payload,
+			}
+			const lastSteer = "most recent correction: "
+			if withSteers {
+				state := engine.State{Version: 3, Steers: []string{
+					"first " + strings.Repeat("a", 1640),
+					"second " + strings.Repeat("b", 1640),
+					"third " + strings.Repeat("c", 1640),
+					lastSteer + strings.Repeat("d", 1640),
+				}}
+				claim.State, err = json.Marshal(state)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := store.SaveState(t.Context(), claim.Lease(), claim.State); err != nil {
+					t.Fatal(err)
+				}
+			}
+			var first engine.SummaryInput
+			summaryCalls := 0
+			worker := &engine.Engine{
+				Store:              store,
+				CompactionMaxBytes: 1,
+				Summarizer: summaryFunc(
+					func(ctx context.Context, request engine.SummaryInput) (string, error) {
+						if summaryCalls == 0 {
+							first = request
+						}
+						summaryCalls++
+						const summary = "Prior dialogue was completed."
+						return summary, chargeSummary(ctx, request, summary)
+					},
+				),
+				Build: func(context.Context, *durable.Store, durable.Spec) (model.ToolCallingChatModel, map[string]engine.Binding, error) {
+					return &fakeModel{
+						generate: func(context.Context, []*schema.Message) (*schema.Message, error) {
+							return schema.AssistantMessage("done", nil), nil
+						},
+					}, nil, nil
+				},
+			}
+			done := executeSubAgentRun(t, worker, claim)
+			if len(first.Messages) == 0 || summaryCalls == 0 || done.Status != durable.Completed {
+				t.Fatalf(
+					"first chunk messages=%d calls=%d run status=%s error=%q",
+					len(first.Messages),
+					summaryCalls,
+					done.Status,
+					done.Error,
+				)
+			}
+			if withSteers {
+				if len(first.Steers) != 1 || !strings.HasPrefix(first.Steers[0], lastSteer) ||
+					len(first.Steers[0]) >= 1640 {
+					t.Fatalf(
+						"steers did not prioritize and truncate the newest correction: %d entries",
+						len(first.Steers),
+					)
+				}
+			} else if len(first.Steers) != 0 {
+				t.Fatalf("empty steering generated a steer: %q", first.Steers)
+			}
+			_, state, _ := compressionResult(t, store, run)
+			if state.SummaryConsecutiveFailures != 0 || state.SummaryCalls != int64(summaryCalls) {
+				t.Fatalf(
+					"unexpected summary progress: calls=%d failures=%d",
+					state.SummaryCalls,
+					state.SummaryConsecutiveFailures,
+				)
+			}
+		})
 	}
 }

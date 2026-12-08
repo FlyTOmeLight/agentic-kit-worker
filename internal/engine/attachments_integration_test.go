@@ -474,7 +474,9 @@ func TestAttachmentOpenAIWireAfterDroppingRounds(t *testing.T) {
 	); err != nil {
 		t.Fatal(err)
 	}
-	replacement := &engine.Engine{Store: store, Build: adapters.Build, CompactionMaxBytes: 3000}
+	// Leave room for the context intent note and the attachment index after
+	// reaching the proactive compaction threshold.
+	replacement := &engine.Engine{Store: store, Build: adapters.Build, CompactionMaxBytes: 3500}
 	assertRunCompleted(t, replacement, run)
 	requests := capture()
 	if len(requests) != 3 {

@@ -6,8 +6,8 @@ github.com/ClickHouse/ch-go v0.74.0 h1:uYs2m4wIt0ZHSM1E72rg0maCfzhR2V3xWb/vZEgpe
 github.com/ClickHouse/ch-go v0.74.0/go.mod h1:sZ/r+8ttZMjyrP9PuFbgoVbth1ywIu2LIQNA2vgko6M=
 github.com/ClickHouse/clickhouse-go/v2 v2.49.0 h1:HgiLTraLGgMe8kYivQ6RzMHDUkU/uFUpsWEAuhVk34Q=
 github.com/ClickHouse/clickhouse-go/v2 v2.49.0/go.mod h1:o8dSgGJGxY7CeWFNiKusF9a5RnLpgzuo7OaNyH0NQPE=
-github.com/FlyTOmeLight/agentic-kit-api v0.18.0 h1:9kBSqswAnRQlGRZlFJJZWzp6gciX3fyX6i3EnV6vd1Q=
-github.com/FlyTOmeLight/agentic-kit-api v0.18.0/go.mod h1:qTBe8x7YWjv/o+I2EV9ktAbgzF+qhv1RxMJ0sL44bwE=
+github.com/FlyTOmeLight/agentic-kit-api v0.19.0 h1:R7zqYj+qw/8XJXJdokUplMqMCYGq2eZIKKSibRcqn20=
+github.com/FlyTOmeLight/agentic-kit-api v0.19.0/go.mod h1:qTBe8x7YWjv/o+I2EV9ktAbgzF+qhv1RxMJ0sL44bwE=
 github.com/FlyTOmeLight/artifact-go v0.5.2 h1:lJaBoyLL3JBfJPSXAhG/bLLHUPHExuh5QUHSa7Amdts=
 github.com/FlyTOmeLight/artifact-go v0.5.2/go.mod h1:zlWIWgkGZvvUmjcc9aggF3Ab4nXmxvkqSC5QCmviDI4=
 github.com/FlyTOmeLight/forge-tenant-api v0.13.0 h1:UUaJfZwAzUWPSZ5ug/re3pWMWHsjz1hN9fc6uhewApg=

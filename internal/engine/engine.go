@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -73,6 +74,7 @@ type Engine struct {
 	Summarizer              Summarizer
 	ModelRetry              ModelRetryPolicy
 	SkillReader             SkillReader
+	MemoryProposer          MemoryProposer
 	AttachmentAccessor      AttachmentAccessor
 	Attachments             AttachmentsPolicy
 	PDFValidator            PDFValidator
@@ -91,6 +93,8 @@ type DeltaPublisher interface {
 }
 
 type operationKey struct{}
+
+type stepIDKey struct{}
 
 type executionKey struct{}
 
@@ -186,7 +190,7 @@ func (e *Engine) executeEpoch(
 	})
 	s := &execution{
 		store: e.Store, run: run,
-		summarizer: e.Summarizer, skillReader: e.SkillReader,
+		summarizer: e.Summarizer, skillReader: e.SkillReader, memoryProposer: e.MemoryProposer,
 		attachmentAccessor:      e.AttachmentAccessor,
 		attachmentsPolicy:       e.Attachments,
 		pdfValidator:            e.PDFValidator,
@@ -279,7 +283,9 @@ func (e *Engine) executeEpoch(
 			hasReturnDirectly = true
 		}
 	}
-	dynamicTools := len(run.Spec.Toolsets) > 0 || len(run.Spec.MCPServers) > 0
+	dynamicTools := len(run.Spec.MCPServers) > 0 || slices.ContainsFunc(run.Spec.Toolsets, func(name string) bool {
+		return name != durable.ToolsetMemory
+	})
 	if dynamicTools {
 		configured := map[string]bool{}
 		for _, t := range run.Spec.Tools {
@@ -320,8 +326,41 @@ func (e *Engine) executeEpoch(
 		tools = append(tools, binding.Tool)
 		dynamicTools = true
 	}
+	if run.ParentRunID == "" && slices.Contains(run.Spec.Toolsets, durable.ToolsetMemory) {
+		if s.memoryProposer == nil {
+			return fail(errors.New("memory toolset requires control-plane memory proposer"))
+		}
+		if _, exists := bindings[proposeMemoryToolName]; exists {
+			return fail(fmt.Errorf("duplicate reserved tool: %s", proposeMemoryToolName))
+		}
+		binding, err := proposeMemoryBinding(s)
+		if err != nil {
+			return fail(err)
+		}
+		bindings[proposeMemoryToolName] = binding
+		tools = append(tools, binding.Tool)
+		dynamicTools = true
+	}
+	snapshot = s.modelSnapshot()
+	hasHistory := hasSessionHistory(snapshot)
+	if !hasHistory && s.store != nil {
+		page, err := s.store.ListSessionHistory(ctx, run.Lease(), 0, 1)
+		if err != nil {
+			switch {
+			case errors.Is(err, durable.ErrLeaseLost):
+				return err
+			case ctx.Err() != nil:
+				return ctx.Err()
+			case errors.Is(err, durable.ErrInvalid):
+				return fail(err)
+			default:
+				return s.commitRetry(ctx, observation, err, time.Second*time.Duration(run.Attempt))
+			}
+		}
+		hasHistory = len(page.Items) > 0
+	}
 	if _, exists := bindings[readStepResultTool]; !exists &&
-		(len(run.Spec.Tools) > 0 || dynamicTools) {
+		(len(run.Spec.Tools) > 0 || dynamicTools || hasHistory) {
 		binding, err := readStepResultBinding(s)
 		if err != nil {
 			return fail(err)
@@ -331,6 +370,14 @@ func (e *Engine) executeEpoch(
 	}
 	if len(tools) > 128 {
 		return fail(fmt.Errorf("tool count %d exceeds limit of 128", len(tools)))
+	}
+	if _, exists := bindings[listHistoryToolName]; !exists && len(tools) < 128 && hasHistory {
+		binding, err := listHistoryBinding(s)
+		if err != nil {
+			return fail(err)
+		}
+		bindings[listHistoryToolName] = binding
+		tools = append(tools, binding.Tool)
 	}
 	bindings[invalidInputTool] = Binding{Policy: durable.ReadOnly}
 	s.bindings = bindings

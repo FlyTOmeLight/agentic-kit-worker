@@ -77,6 +77,7 @@ type execution struct {
 	toolError                error
 	summarizer               Summarizer
 	skillReader              SkillReader
+	memoryProposer           MemoryProposer
 	attachmentAccessor       AttachmentAccessor
 	attachmentsPolicy        AttachmentsPolicy
 	pdfValidator             PDFValidator

@@ -145,9 +145,9 @@ func TestEinoTrimsContextUnderBudget(t *testing.T) {
 	r := submit(t, s, "read", durable.ReadOnly)
 
 	claimed := getClaim(t, s)
-	// Set byte budget small enough that lowest-priority memory must be trimmed
+	// Leave room for both built-in tool schemas and high-priority memory at the compaction target.
 	claimed.ContextSnapshot = sampleSnapshot(t, contextbuilder.Budget{
-		MaxInputBytes: 2200,
+		MaxInputBytes: 3580,
 	})
 
 	var modelCalls int
@@ -229,9 +229,9 @@ func TestEinoFailsWhenToolOutputExceedsBudgetDuringExecution(t *testing.T) {
 	r := submit(t, s, "read", durable.ReadOnly)
 
 	claimed := getClaim(t, s)
-	// Budget allows initial prompt and restore tool schema, but will not tolerate an enormous tool response
+	// The prompt and built-in schemas fit initially. The current tool result exceeds the hard limit.
 	claimed.ContextSnapshot = sampleSnapshot(t, contextbuilder.Budget{
-		MaxInputBytes: 1000,
+		MaxInputBytes: 2100,
 	})
 
 	var modelCalls int
@@ -262,7 +262,6 @@ func TestEinoFailsWhenToolOutputExceedsBudgetDuringExecution(t *testing.T) {
 					Tool: &fakeTool{
 						name: "read",
 						invoke: func(_ context.Context, _ string) (string, error) {
-							// Return gigantic tool result that blows through the 1,000-byte budget
 							return strings.Repeat("huge tool output block ", 50), nil
 						},
 					},

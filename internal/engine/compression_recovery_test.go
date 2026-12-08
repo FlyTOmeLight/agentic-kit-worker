@@ -209,6 +209,9 @@ func TestRollingCompactionPreservesInputsAndPromotesSession(t *testing.T) {
 			if request.PreviousSummary != summary || len(request.Messages) == 0 {
 				return "", fmt.Errorf("unlinked summary chunk %d", summaryCalls+1)
 			}
+			if len(request.Steers) != 1 || request.Steers[0] != steer {
+				return "", fmt.Errorf("summary did not receive the active steer: %q", request.Steers)
+			}
 			payload, err := json.Marshal(request.Messages)
 			if err != nil {
 				return "", err
@@ -647,4 +650,76 @@ func compressionResult(
 		}
 	}
 	return done, state, result
+}
+
+func TestReadStepResultDefaultTailMergeThreshold(t *testing.T) {
+	store, _ := testDB(t)
+	ascii := func(length int) string { return strings.Repeat("x", length) }
+	cases := []struct {
+		result string
+		offset int
+		limit  int
+		start  int
+		end    int
+	}{
+		{result: ascii(8192), end: 8192},
+		{result: ascii(9011), end: 9011},
+		{result: ascii(9012), end: 8192},
+		{result: ascii(9011), limit: 8192, end: 8192},
+		{result: ascii(8191) + "界" + ascii(818), end: 8191},
+		{result: "界" + ascii(9008) + "界", offset: 1, start: 3, end: 9014},
+	}
+	resultText := make([]string, len(cases))
+	for i, tc := range cases {
+		resultText[i] = tc.result
+	}
+	var priorID string
+	modelURL, calls := subAgentModelServer(t, func(turn int, request subAgentModelRequest) subAgentModelReply {
+		if turn > 1 {
+			tc := cases[turn-2]
+			var page struct {
+				Content   string `json:"content"`
+				Offset    int    `json:"offset"`
+				Next      int    `json:"next_offset"`
+				Truncated bool   `json:"truncated"`
+				Total     int    `json:"total_bytes"`
+			}
+			results := request.toolResults()
+			if err := json.Unmarshal([]byte(results[len(results)-1]), &page); err != nil ||
+				page.Offset != tc.start || page.Next != tc.end || page.Total != len(tc.result) ||
+				page.Content != tc.result[tc.start:tc.end] || !utf8.ValidString(page.Content) ||
+				page.Truncated != (tc.end < len(tc.result)) {
+				t.Errorf(
+					"case %d: got offset=%d next=%d total=%d truncated=%t, want offset=%d next=%d total=%d, err=%v",
+					turn-2,
+					page.Offset,
+					page.Next,
+					page.Total,
+					page.Truncated,
+					tc.start,
+					tc.end,
+					len(tc.result),
+					err,
+				)
+			}
+		}
+		if turn > len(cases) {
+			return subAgentModelReply{content: "tail pages checked"}
+		}
+		tc := cases[turn-1]
+		handle := fmt.Sprintf("%s:prior-%d", priorID, turn-1)
+		return subAgentModelReply{calls: []schema.ToolCall{subAgentReplyCall(durable.ReadStepResultToolName,
+			fmt.Sprintf(`{"step_id":%q,"offset":%d,"limit":%d}`, handle, tc.offset, tc.limit),
+		)}}
+	})
+	config := durable.AgentConfig{Model: subAgentModelSpec("tail paging", modelURL), MaxTurns: len(cases) + 2}
+	session, prior := completeHistoryFixture(t, store, config, resultText...)
+	priorID = prior.ID
+	run := acceptHistoryTurn(t, store, session, config)
+	worker := &engine.Engine{Store: store, Build: adapters.Build}
+	done := executeSubAgentRun(t, worker, claimSubAgentRun(t, store, run.ID))
+	if done.Status != durable.Completed || done.Output != "tail pages checked" ||
+		int(calls.Load()) != len(cases)+1 {
+		t.Fatalf("status=%s error=%q modelCalls=%d", done.Status, done.Error, calls.Load())
+	}
 }

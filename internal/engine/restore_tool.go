@@ -50,9 +50,10 @@ func stepResultToolInfo() (*schema.ToolInfo, error) {
 	if err := json.Unmarshal([]byte(`{
 		"type":"object",
 		"properties":{
-			"step_id":{"type":"string","minLength":1,"description":"A completed step ID from this run."},
+			"run_id":{"type":"string","description":"For history, pass the directory runID and put its raw stepID in step_id. Omit for current step IDs or legacy <run_id>:<step_id> handles."},
+			"step_id":{"type":"string","minLength":1},
 			"offset":{"type":"integer","minimum":0,"default":0,"description":"Start at this byte offset."},
-			"limit":{"type":"integer","default":8192,"maximum":16384,"description":"Maximum bytes to return."}
+			"limit":{"type":"integer","default":8192,"maximum":16384,"description":"Omit or use 0 for 8192 bytes, or up to 9011 on the last page. Positive limits cap bytes, up to 16384."}
 		},
 		"required":["step_id"]
 	}`), &parameters); err != nil {
@@ -60,13 +61,14 @@ func stepResultToolInfo() (*schema.ToolInfo, error) {
 	}
 	return &schema.ToolInfo{
 		Name:        readStepResultTool,
-		Desc:        "Read the original result of a completed tool step in this run. Use next_offset to continue reading.",
+		Desc:        "Read a completed step result. Continue with next_offset.",
 		ParamsOneOf: schema.NewParamsOneOfByJSONSchema(&parameters),
 	}, nil
 }
 
 func (t *stepResultReader) InvokableRun(ctx context.Context, raw string, _ ...tool.Option) (string, error) {
 	var args struct {
+		RunID  string `json:"run_id"`
 		StepID string `json:"step_id"`
 		Offset int64  `json:"offset"`
 		Limit  int64  `json:"limit"`
@@ -77,23 +79,32 @@ func (t *stepResultReader) InvokableRun(ctx context.Context, raw string, _ ...to
 	if strings.TrimSpace(args.StepID) == "" || args.Offset < 0 {
 		return toolInputFeedback(errors.New("step_id is required and offset must be non-negative")), nil
 	}
-	full, err := t.execution.store.ReadStepResult(ctx, t.execution.run.Lease(), args.StepID)
+	runID := strings.TrimSpace(args.RunID)
+	full, err := t.execution.store.ReadStepResultByRun(ctx, t.execution.run.Lease(), runID, args.StepID)
 	if errors.Is(err, durable.ErrNotFound) {
-		return toolInputFeedback(errors.New("step_id does not identify a completed step in this run")), nil
+		return toolInputFeedback(
+			errors.New(
+				"no completed result is available for this step; use a current step ID or the history directory's run_id and step_id",
+			),
+		), nil
 	}
 	if err != nil {
 		return "", err
 	}
-	limit := args.Limit
-	if limit == 0 {
-		limit = defaultReadLimit
-	}
-	limit = max(1, min(limit, maxReadLimit))
 	offset := int(min(args.Offset, int64(len(full))))
 	for offset < len(full) && !utf8.RuneStart(full[offset]) {
 		offset++
 	}
-	end := offset + int(min(limit, int64(len(full)-offset)))
+	remaining := len(full) - offset
+	limit := int(max(1, min(args.Limit, maxReadLimit)))
+	if args.Limit == 0 {
+		limit = defaultReadLimit
+		if remaining > defaultReadLimit && remaining <= defaultReadLimit+defaultReadLimit/10 &&
+			remaining <= maxReadLimit {
+			limit = remaining
+		}
+	}
+	end := offset + min(limit, remaining)
 	for end < len(full) && end > offset && !utf8.RuneStart(full[end]) {
 		end--
 	}
@@ -101,12 +112,13 @@ func (t *stepResultReader) InvokableRun(ctx context.Context, raw string, _ ...to
 		return toolInputFeedback(errors.New("limit is too small for the next UTF-8 character")), nil
 	}
 	result, err := json.Marshal(struct {
+		RunID     string `json:"run_id,omitempty"`
 		StepID    string `json:"step_id"`
 		Offset    int    `json:"offset"`
 		Next      int    `json:"next_offset"`
 		Total     int    `json:"total_bytes"`
 		Truncated bool   `json:"truncated"`
 		Content   string `json:"content"`
-	}{StepID: args.StepID, Offset: offset, Next: end, Total: len(full), Truncated: end < len(full), Content: full[offset:end]})
+	}{RunID: runID, StepID: args.StepID, Offset: offset, Next: end, Total: len(full), Truncated: end < len(full), Content: full[offset:end]})
 	return string(result), err
 }

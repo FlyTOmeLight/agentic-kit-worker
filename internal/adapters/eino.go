@@ -350,7 +350,7 @@ func (b *Builder) Build(
 	store *durable.Store,
 	spec durable.Spec,
 ) (llm model.ToolCallingChatModel, bindings map[string]engine.Binding, err error) {
-	var hasFilesystem, hasBrowser bool
+	var hasFilesystem, hasBrowser, hasMemory bool
 	for _, name := range spec.Toolsets {
 		switch name {
 		case durable.ToolsetFilesystem:
@@ -363,6 +363,11 @@ func (b *Builder) Build(
 				return nil, nil, fmt.Errorf("duplicate toolset %q", name)
 			}
 			hasBrowser = true
+		case durable.ToolsetMemory:
+			if hasMemory {
+				return nil, nil, fmt.Errorf("duplicate toolset %q", name)
+			}
+			hasMemory = true
 		default:
 			return nil, nil, fmt.Errorf("unknown toolset %q", name)
 		}
@@ -516,6 +521,26 @@ func (b *Builder) Build(
 			bindings[name] = binding
 		}
 	}
+	// Reserve required engine bindings before adding discovered tools.
+	reserved := 0
+	rc, _ := engine.BuildRunContext(ctx)
+	if rc.ParentRunID == "" && (len(spec.SubAgents) > 0 || spec.SelfDelegate) {
+		if _, exists := bindings[durable.DelegateSubAgentToolName]; !exists {
+			reserved++
+		}
+	}
+	if len(spec.Skills) > 0 {
+		if _, exists := bindings[durable.LoadSkillToolName]; !exists {
+			reserved++
+		}
+	}
+	if hasMemory && rc.ParentRunID == "" {
+		reserved++
+	}
+	if _, exists := bindings[durable.ReadStepResultToolName]; !exists &&
+		(len(bindings)+reserved > 0 || len(spec.MCPServers) > 0) {
+		reserved++
+	}
 	if len(spec.MCPServers) > 0 {
 		discovered, err = discoverMCPServers(ctx, spec, credentials)
 		if err != nil {
@@ -533,23 +558,7 @@ func (b *Builder) Build(
 			}
 		}
 	}
-	count := len(bindings)
-	rc, _ := engine.BuildRunContext(ctx)
-	if (len(spec.SubAgents) > 0 || spec.SelfDelegate) && rc.ParentRunID == "" {
-		if _, exists := bindings[durable.DelegateSubAgentToolName]; !exists {
-			count++
-		}
-	}
-	if len(spec.Skills) > 0 {
-		if _, exists := bindings[durable.LoadSkillToolName]; !exists {
-			count++
-		}
-	}
-	if _, exists := bindings[durable.ReadStepResultToolName]; !exists &&
-		(count > 0 || len(spec.MCPServers) > 0) {
-		count++
-	}
-	if count > 128 {
+	if count := len(bindings) + reserved; count > 128 {
 		return nil, nil, fmt.Errorf("tool count %d exceeds limit of 128", count)
 	}
 	for name, binding := range bindings {

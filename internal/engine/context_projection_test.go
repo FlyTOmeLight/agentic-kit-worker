@@ -90,13 +90,15 @@ func TestEinoPreviewsToolOutputAndStoresOriginal(t *testing.T) {
 }
 
 func TestEinoReducesHistoryInTwoLevels(t *testing.T) {
+	// At half the hard limit, the first target fits the collapsed history
+	// alongside the built-in schemas. The second target only fits the current turn.
 	for _, test := range []struct {
 		name       string
 		limit      int64
 		keepAnswer bool
 	}{
-		{name: "retain question and final answer", limit: 1450, keepAnswer: true},
-		{name: "remove whole oldest turn", limit: 1250},
+		{name: "retain question and final answer", limit: 3000, keepAnswer: true},
+		{name: "remove whole oldest turn", limit: 2600},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			store, _ := testDB(t)

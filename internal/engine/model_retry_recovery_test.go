@@ -659,7 +659,8 @@ func TestModelRetryPersistsAndWaitsOnDatabaseClock(t *testing.T) {
 	var databaseTime atomic.Int64
 	databaseTime.Store(start.UnixNano())
 	if err := store.DB().Callback().Row().Before("gorm:row").Register("test:retry_clock", func(query *gorm.DB) {
-		if query.Statement.SQL.String() == "SELECT clock_timestamp()" {
+		_, inTransaction := query.Statement.ConnPool.(gorm.TxCommitter)
+		if !inTransaction && query.Statement.SQL.String() == "SELECT clock_timestamp()" {
 			query.Statement.SQL.Reset()
 			query.Statement.SQL.WriteString("SELECT CAST($1 AS timestamptz)")
 			query.Statement.Vars = []any{time.Unix(0, databaseTime.Load()).UTC()}

@@ -574,3 +574,82 @@ func TestMCPBuildFailureClassification(t *testing.T) {
 		})
 	}
 }
+
+func TestMCPAndMemoryReserveAllRequiredToolSlots(t *testing.T) {
+	for _, staticCount := range []int{125, 126} {
+		t.Run(fmt.Sprintf("%d static tools", staticCount), func(t *testing.T) {
+			store, _ := testDB(t)
+			remote := mcp.NewServer(&mcp.Implementation{Name: "catalog", Version: "test"}, nil)
+			addIntegrationMCPTool(
+				remote,
+				"lookup",
+				func(context.Context, *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+					return integrationMCPText("found"), nil
+				},
+			)
+			mcpURL, requests := integrationMCPServer(t, remote, nil)
+			modelURL, modelCalls := subAgentModelServer(
+				t,
+				func(_ int, req subAgentModelRequest) subAgentModelReply {
+					if len(req.Tools) != 128 || !req.hasTool(durable.ReadStepResultToolName) ||
+						!req.hasTool(
+							durable.ProposeMemoryToolName,
+						) || !req.hasTool(integrationMCPLookup) ||
+						req.hasTool(durable.ListHistoryMessagesToolName) {
+						t.Errorf("invalid tools at capacity: count=%d", len(req.Tools))
+					}
+					return subAgentModelReply{content: "all required tools advertised"}
+				},
+			)
+			config := durable.AgentConfig{
+				Model:    subAgentModelSpec("tools", modelURL),
+				MaxTurns: 3,
+				Toolsets: []string{
+					durable.ToolsetMemory,
+				},
+				MCPServers: []durable.MCPServerSpec{{Name: "catalog", URL: mcpURL}},
+			}
+			for i := range staticCount {
+				config.Tools = append(config.Tools, durable.ToolSpec{
+					Name: fmt.Sprintf(
+						"static_%03d",
+						i,
+					),
+					URL:        modelURL,
+					Policy:     durable.ReadOnly,
+					Parameters: json.RawMessage(`{"type":"object"}`),
+				})
+			}
+			session, _ := completeHistoryFixture(t, store, config)
+			run := acceptHistoryTurn(t, store, session, config)
+			proposer := memoryProposerHTTP(t, func(w http.ResponseWriter, _ *http.Request) {
+				t.Error("model unexpectedly called propose_memory")
+				w.WriteHeader(http.StatusBadRequest)
+			})
+			worker := &engine.Engine{Store: store, Build: adapters.Build, MemoryProposer: proposer}
+			done := executeSubAgentRun(t, worker, claimSubAgentRun(t, store, run.ID))
+			if staticCount == 126 {
+				if done.Status != durable.Failed ||
+					!strings.Contains(done.Error, "tool count 129 exceeds limit of 128") ||
+					modelCalls.Load() != 0 {
+					t.Fatalf(
+						"over-capacity run: status=%s error=%q model calls=%d",
+						done.Status,
+						done.Error,
+						modelCalls.Load(),
+					)
+				}
+			} else if done.Status != durable.Completed || done.Output != "all required tools advertised" || modelCalls.Load() != 1 {
+				t.Fatalf(
+					"run at capacity: status=%s error=%q model calls=%d",
+					done.Status,
+					done.Error,
+					modelCalls.Load(),
+				)
+			}
+			if countMCPRequests(requests(), http.MethodDelete) != 1 {
+				t.Errorf("MCP session was not closed: %+v", requests())
+			}
+		})
+	}
+}

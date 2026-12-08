@@ -17,6 +17,7 @@ import (
 	"github.com/cloudwego/eino/components/model"
 	"github.com/cloudwego/eino/schema"
 
+	"github.com/FlyTOmeLight/agentic-kit-worker/internal/adapters"
 	"github.com/FlyTOmeLight/agentic-kit-worker/internal/engine"
 )
 
@@ -528,14 +529,7 @@ func TestSkillCompactionCarriesPinAndToolCap128(t *testing.T) {
 	claimedCap := getClaim(t, store)
 	execCap := &engine.Engine{
 		Store: store,
-		Build: func(context.Context, *durable.Store, durable.Spec) (model.ToolCallingChatModel, map[string]engine.Binding, error) {
-			b := make(map[string]engine.Binding, 127)
-			for i := range 127 {
-				name := fmt.Sprintf("t%d", i)
-				b[name] = engine.Binding{Policy: durable.ReadOnly, Tool: &fakeTool{name: name}}
-			}
-			return &fakeModel{}, b, nil
-		},
+		Build: adapters.Build,
 	}
 	if err := execCap.Execute(ctx, claimedCap); err != nil {
 		t.Fatal(err)

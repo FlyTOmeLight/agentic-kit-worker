@@ -3,7 +3,7 @@ module github.com/FlyTOmeLight/agentic-kit-worker
 go 1.27.1
 
 require (
-	github.com/FlyTOmeLight/agentic-kit-api v0.18.0
+	github.com/FlyTOmeLight/agentic-kit-api v0.19.0
 	github.com/FlyTOmeLight/server-go v0.18.1
 	github.com/SalvioniDigitalSolutions/gopdf v0.0.0-20261125062545-d34aca678d77
 	github.com/agent-infra/sandbox-sdk-go v0.0.5

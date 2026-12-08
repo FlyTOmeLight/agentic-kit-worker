@@ -722,6 +722,7 @@ func (s *execution) wrapTool(next compose.InvokableToolEndpoint) compose.Invokab
 			return nil, tool.Interrupt(ctx, "save execution boundary")
 		}
 		ctx = context.WithValue(ctx, operationKey{}, s.run.ID+":"+input.CallID)
+		ctx = context.WithValue(ctx, stepIDKey{}, input.CallID)
 		ctx = sandboxAdapter.WithOperationID(ctx, s.run.ID+":"+input.CallID)
 		var collector artifactCollector
 		ctx = context.WithValue(ctx, artifactCollectorKey{}, &collector)
@@ -737,6 +738,10 @@ func (s *execution) wrapTool(next compose.InvokableToolEndpoint) compose.Invokab
 			return result, err
 		}()
 		if err != nil {
+			if errors.Is(err, durable.ErrLeaseLost) {
+				s.toolError = err
+				return nil, err
+			}
 			var unknown interface{ OutcomeUnknown() bool }
 			var review interface{ ReviewRequired() bool }
 			if (errors.As(err, &unknown) && unknown.OutcomeUnknown()) ||
