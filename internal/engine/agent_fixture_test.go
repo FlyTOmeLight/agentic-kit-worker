@@ -67,15 +67,20 @@ func submitChatFixture(
 	if err != nil {
 		t.Fatal(err)
 	}
+	var instruction string
+	if config.Prompt != nil {
+		instruction = config.Prompt.Inline
+	}
 	run, _, err := s.Accept(ctx, execution.SubmitCommand{
-		Owner:       owner,
-		RequestKey:  durable.NewID(),
-		RequestHash: durable.Hash(input),
-		TTL:         ttl,
-		MaxAttempts: maxAttempts,
-		Kind:        execution.SubmitChat,
-		SessionID:   session.ID,
-		Query:       query,
+		SystemInstruction: instruction,
+		Owner:             owner,
+		RequestKey:        durable.NewID(),
+		RequestHash:       durable.Hash(input),
+		TTL:               ttl,
+		MaxAttempts:       maxAttempts,
+		Kind:              execution.SubmitChat,
+		SessionID:         session.ID,
+		Query:             query,
 	}, func(ctx context.Context, tx *gorm.DB, facts execution.SubmissionFacts) (execution.PreparedSubmission, error) {
 		prepared, err := durable.PrepareChatSubmission(config, agentID, version, nil)(ctx, tx, facts)
 		if err != nil {

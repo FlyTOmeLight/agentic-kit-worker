@@ -380,16 +380,20 @@ func configureConversation(t *testing.T, base string, spec durable.Spec) durable
 			t.Fatal(err)
 		}
 	}
+	instruction := spec.SystemPrompt
+	if instruction == "" {
+		instruction = "System instructions."
+	}
 	var a durable.Agent
 	call(
 		"/v1/agents",
 		map[string]any{
 			"name": "test",
 			"config": durable.AgentConfig{
-				SystemPrompt: spec.SystemPrompt,
-				Model:        spec.Model,
-				Tools:        spec.Tools,
-				MaxTurns:     spec.MaxTurns,
+				Prompt:   &durable.PromptSpec{Inline: instruction},
+				Model:    spec.Model,
+				Tools:    spec.Tools,
+				MaxTurns: spec.MaxTurns,
 			},
 		},
 		&a,

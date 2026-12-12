@@ -420,6 +420,7 @@ AllowedServices = ["allowed"]
 	callUser(http.MethodPost, "/v1/agents", sdk.CreateAgentRequest{
 		Name: "memory merge test",
 		Config: durable.AgentConfig{
+			Prompt:   &durable.PromptSpec{Inline: "System instructions."},
 			Model:    subAgentModelSpec("memory", modelURL),
 			Toolsets: []string{durable.ToolsetMemory},
 			MaxTurns: 4,

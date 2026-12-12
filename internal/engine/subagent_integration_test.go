@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/FlyTOmeLight/agentic-kit-api/pkg/contextbuilder"
 	"github.com/FlyTOmeLight/agentic-kit-api/pkg/durable"
 	"github.com/FlyTOmeLight/agentic-kit-api/pkg/execution"
 	"github.com/cloudwego/eino/components/model"
@@ -138,12 +139,17 @@ func subAgentModelSpec(name, url string) durable.ModelSpec {
 func subAgentSpecialist(t *testing.T, store *durable.Store, url string) durable.SubAgentSnapshot {
 	t.Helper()
 	config := durable.AgentConfig{
-		Model: subAgentModelSpec(specialistModel, url), SystemPrompt: specialistPrompt, MaxTurns: 5,
+		Model: subAgentModelSpec(
+			specialistModel,
+			url,
+		),
+		Prompt:   &durable.PromptSpec{Inline: specialistPrompt},
+		MaxTurns: 5,
 	}
 	id, _ := createPublishedAgentFixture(t, store, "owner", "review specialist", config)
 	return durable.SubAgentSnapshot{
 		Name: "review", Description: "Review the proposed change", AgentID: id, ConfigVersion: "1",
-		Model: config.Model, SystemPrompt: config.SystemPrompt, MaxTurns: config.MaxTurns, PricingFrozen: true,
+		Model: config.Model, SystemPrompt: config.Prompt.Inline, MaxTurns: config.MaxTurns, PricingFrozen: true,
 		PricingSnapshot: &execution.PricingSnapshot{
 			Version: "specialist-rate", Model: config.Model.Name, BaseURL: config.Model.BaseURL,
 			InputPerMillion: 5, OutputPerMillion: 7,
@@ -330,11 +336,12 @@ func TestSubAgentFrozenModesEndToEnd(t *testing.T) {
 			)
 			config := durable.AgentConfig{
 				Model:        subAgentModelSpec("parent", url),
-				SystemPrompt: parentPrompt,
+				Prompt:       &durable.PromptSpec{Inline: parentPrompt},
 				MaxTurns:     6,
 				SelfDelegate: self,
 			}
 			var specialist durable.SubAgentSnapshot
+			rootPrompt := testFrozenPromptManifest("root", "2")
 			if self {
 				config.Tools = []durable.ToolSpec{
 					{
@@ -346,6 +353,7 @@ func TestSubAgentFrozenModesEndToEnd(t *testing.T) {
 				}
 			} else {
 				specialist = subAgentSpecialist(t, store, url)
+				specialist.PromptManifest = testFrozenPromptManifest("specialist", "1")
 			}
 			_, root := submitChatFixture(
 				t,
@@ -358,6 +366,7 @@ func TestSubAgentFrozenModesEndToEnd(t *testing.T) {
 				4,
 				pricedSpec(1, 2),
 				func(spec *durable.Spec) {
+					spec.PromptManifest = rootPrompt
 					spec.History = []durable.Message{
 						{Role: "user", Content: "private parent history"},
 					}
@@ -380,11 +389,30 @@ func TestSubAgentFrozenModesEndToEnd(t *testing.T) {
 				},
 			}
 			start := time.Now()
-			child := waitingChild(
-				t,
-				store,
-				executeSubAgentRun(t, worker, claimSubAgentRun(t, store, root.ID)),
-			)
+			paused := executeSubAgentRun(t, worker, claimSubAgentRun(t, store, root.ID))
+			child := waitingChild(t, store, paused)
+			wantChildPrompt, wantChildManifest := parentPrompt, rootPrompt
+			if !self {
+				wantChildPrompt, wantChildManifest = specialist.SystemPrompt, specialist.PromptManifest
+				if len(paused.Spec.SubAgents) != 1 ||
+					!reflect.DeepEqual(
+						paused.Spec.SubAgents[0].PromptManifest,
+						specialist.PromptManifest,
+					) ||
+					paused.Spec.SubAgents[0].SystemPrompt != specialist.SystemPrompt {
+					t.Fatalf(
+						"parent checkpoint lost the specialist prompt: %+v",
+						paused.Spec.SubAgents,
+					)
+				}
+			}
+			snapshot, err := contextbuilder.DecodeSnapshot(contextbuilder.Envelope(child.ContextSnapshot))
+			if err != nil || child.Spec.SystemPrompt != wantChildPrompt ||
+				!reflect.DeepEqual(child.Spec.PromptManifest, wantChildManifest) ||
+				snapshot.Materials.SystemInstruction != wantChildPrompt ||
+				child.RoutingBucket != "direct" {
+				t.Fatalf("child prompt not persisted: %+v, snapshot error=%v", child.Spec, err)
+			}
 			ttl := 60 * time.Second
 			if self {
 				ttl = 10 * time.Minute
@@ -419,7 +447,14 @@ func TestSubAgentFrozenModesEndToEnd(t *testing.T) {
 					builtChild, completedChild.Status, completedChild.Output, completedChild.Error,
 					completedChild.TokensUsed, completedChild.CostUSD)
 			}
-			parent := executeSubAgentRun(t, worker, claimSubAgentRun(t, store, root.ID))
+			resumed := claimSubAgentRun(t, store, root.ID)
+			if resumed.Spec.SystemPrompt != parentPrompt ||
+				!reflect.DeepEqual(resumed.Spec.PromptManifest, rootPrompt) ||
+				!reflect.DeepEqual(resumed.Spec.SubAgents, paused.Spec.SubAgents) {
+				t.Fatalf("reclaimed parent lost the frozen prompts: %+v", resumed.Spec)
+			}
+			replacement := &engine.Engine{Store: store, Build: worker.Build}
+			parent := executeSubAgentRun(t, replacement, resumed)
 			if parent.Status != durable.Completed || parent.Output != "parent used child finding" ||
 				requests.Load() != wantRequests ||
 				parent.TokensUsed != 6 ||
@@ -436,6 +471,18 @@ func TestSubAgentFrozenModesEndToEnd(t *testing.T) {
 			}
 			countSubAgentChildren(t, store, root.ID, 1)
 		})
+	}
+}
+
+func testFrozenPromptManifest(id, version string) *execution.PromptManifest {
+	return &execution.PromptManifest{
+		ArtifactID: id,
+		VersionURI: "artifact://tenant/projects/project/artifacts/prompt/" + id + "/versions/v" + version,
+		Version:    version,
+		SnippetURIs: []string{
+			"artifact://tenant/projects/project/artifacts/prompt-snippet/guide/versions/v1",
+		},
+		VariablesDigest: "sha256:" + strings.Repeat(version, 64),
 	}
 }
 
@@ -1145,7 +1192,7 @@ func TestSubAgentChildDelegationReturnsCorrectableFeedback(t *testing.T) {
 	})
 	_, root := submitChatFixture(t, store, "owner", "self-delegate-guard", durable.AgentConfig{
 		Model:        subAgentModelSpec("parent", url),
-		SystemPrompt: "Use delegate_subagent for subtasks.",
+		Prompt:       &durable.PromptSpec{Inline: "Use delegate_subagent for subtasks."},
 		MaxTurns:     5,
 		SelfDelegate: true,
 		Tools: []durable.ToolSpec{{
