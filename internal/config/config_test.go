@@ -4,6 +4,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -31,6 +32,26 @@ func decodeConfig(t *testing.T, path string) (Config, error) {
 		return cfg, err
 	}
 	return cfg, cfg.Validate()
+}
+
+func TestCompactionProactiveThresholdPct(t *testing.T) {
+	t.Setenv("DATABASE_URL", "postgres://localhost/db")
+	path := filepath.Join("..", "..", "conf", "server", "config.toml")
+	for _, pct := range []string{"0", "50", "80", "95", "-1", "49", "96"} {
+		t.Run(pct, func(t *testing.T) {
+			t.Setenv("COMPACTION_PROACTIVE_THRESHOLD_PCT", pct)
+			cfg, err := decodeConfig(t, path)
+			if pct == "-1" || pct == "49" || pct == "96" {
+				if err == nil || !strings.Contains(err.Error(), "Compaction.ProactiveThresholdPct") {
+					t.Fatalf("unexpected validation error: %v", err)
+				}
+				return
+			}
+			if err != nil || strconv.Itoa(cfg.Compaction.ProactiveThresholdPct) != pct {
+				t.Fatalf("compaction=%+v error=%v", cfg.Compaction, err)
+			}
+		})
+	}
 }
 
 func TestFrameworkConfig(t *testing.T) {

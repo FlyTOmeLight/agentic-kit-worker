@@ -10,6 +10,23 @@ import (
 	"github.com/cloudwego/eino/schema"
 )
 
+func PrepareProjectionForTest(t *testing.T, worker *Engine, run *durable.Run, messages []*schema.Message,
+	attempt int, targetBytes int64,
+) ([]*schema.Message, *durable.ContextInfo, error) {
+	t.Helper()
+	snapshot, err := decodeSnapshot(run)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := &execution{run: run, store: worker.Store, snapshot: snapshot, summarizer: worker.Summarizer,
+		redactor: NewSecretRedactor(), compactionProactiveThresholdPct: worker.CompactionProactiveThresholdPct}
+	if err := json.Unmarshal(run.State, &s.state); err != nil {
+		t.Fatal(err)
+	}
+	out, info, _, err := s.prepareModelInput(t.Context(), messages, nil, attempt, 0, targetBytes)
+	return out, info, err
+}
+
 func ModelBoundaryForTest(
 	t *testing.T,
 	store *durable.Store,

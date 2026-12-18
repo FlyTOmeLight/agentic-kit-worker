@@ -152,15 +152,16 @@ func newEngine(cfg *config.Config, store *durable.Store) (*engine.Engine, error)
 		StreamIdleTimeout:       cfg.Worker.StreamIdleTimeout,
 	})
 	return &engine.Engine{
-		Store:                   store,
-		Metrics:                 engine.DefaultMetrics().WithModelPolicy(metricsPolicy),
-		Build:                   builder.Build,
-		Summarizer:              adapters.Summarizer{Credentials: credentials},
-		ModelRetry:              modelRetry,
-		Attachments:             attachmentsPolicy,
-		PDFValidator:            engine.NewSubprocessPDFValidator(),
-		CompactionMaxBytes:      cfg.Compaction.MaxInputBytes,
-		StreamFirstChunkTimeout: cfg.Worker.StreamFirstChunkTimeout,
-		StreamIdleTimeout:       cfg.Worker.StreamIdleTimeout,
+		Store:                           store,
+		Metrics:                         engine.DefaultMetrics().WithModelPolicy(metricsPolicy),
+		Build:                           builder.Build,
+		Summarizer:                      adapters.Summarizer{Credentials: credentials},
+		ModelRetry:                      modelRetry,
+		Attachments:                     attachmentsPolicy,
+		PDFValidator:                    engine.NewSubprocessPDFValidator(),
+		CompactionMaxBytes:              cfg.Compaction.MaxInputBytes,
+		CompactionProactiveThresholdPct: cfg.Compaction.ProactiveThresholdPct,
+		StreamFirstChunkTimeout:         cfg.Worker.StreamFirstChunkTimeout,
+		StreamIdleTimeout:               cfg.Worker.StreamIdleTimeout,
 	}, nil
 }

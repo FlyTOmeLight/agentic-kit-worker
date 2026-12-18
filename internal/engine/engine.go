@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/FlyTOmeLight/agentic-kit-api/pkg/agent"
+	"github.com/FlyTOmeLight/agentic-kit-api/pkg/contextbuilder"
 	"github.com/FlyTOmeLight/agentic-kit-api/pkg/durable"
 	"github.com/cloudwego/eino/adk"
 	"github.com/cloudwego/eino/components/model"
@@ -68,21 +69,22 @@ func BuildRunContext(ctx context.Context) (RunContext, bool) {
 }
 
 type Engine struct {
-	Store                   *durable.Store
-	Metrics                 *Metrics
-	Build                   Build
-	Summarizer              Summarizer
-	ModelRetry              ModelRetryPolicy
-	SkillReader             SkillReader
-	MemoryProposer          MemoryProposer
-	AttachmentAccessor      AttachmentAccessor
-	Attachments             AttachmentsPolicy
-	PDFValidator            PDFValidator
-	PublicPDFClient         *http.Client
-	CompactionMaxBytes      int
-	StreamFirstChunkTimeout time.Duration
-	StreamIdleTimeout       time.Duration
-	NewDeltaPublisher       func(context.Context) DeltaPublisher
+	Store                           *durable.Store
+	Metrics                         *Metrics
+	Build                           Build
+	Summarizer                      Summarizer
+	ModelRetry                      ModelRetryPolicy
+	SkillReader                     SkillReader
+	MemoryProposer                  MemoryProposer
+	AttachmentAccessor              AttachmentAccessor
+	Attachments                     AttachmentsPolicy
+	PDFValidator                    PDFValidator
+	PublicPDFClient                 *http.Client
+	CompactionMaxBytes              int
+	CompactionProactiveThresholdPct int
+	StreamFirstChunkTimeout         time.Duration
+	StreamIdleTimeout               time.Duration
+	NewDeltaPublisher               func(context.Context) DeltaPublisher
 }
 
 // DeltaPublisher accepts best-effort deltas from a single model stream.
@@ -191,16 +193,17 @@ func (e *Engine) executeEpoch(
 	s := &execution{
 		store: e.Store, run: run,
 		summarizer: e.Summarizer, skillReader: e.SkillReader, memoryProposer: e.MemoryProposer,
-		attachmentAccessor:      e.AttachmentAccessor,
-		attachmentsPolicy:       e.Attachments,
-		pdfValidator:            e.PDFValidator,
-		publicPDFClient:         e.PublicPDFClient,
-		redactor:                NewSecretRedactor(),
-		compactionMaxBytes:      e.CompactionMaxBytes,
-		streamFirstChunkTimeout: e.StreamFirstChunkTimeout,
-		streamIdleTimeout:       e.StreamIdleTimeout,
-		modelRetry:              e.ModelRetry,
-		newDeltaPublisher:       e.NewDeltaPublisher,
+		attachmentAccessor:              e.AttachmentAccessor,
+		attachmentsPolicy:               e.Attachments,
+		pdfValidator:                    e.PDFValidator,
+		publicPDFClient:                 e.PublicPDFClient,
+		redactor:                        NewSecretRedactor(),
+		compactionMaxBytes:              e.CompactionMaxBytes,
+		compactionProactiveThresholdPct: e.CompactionProactiveThresholdPct,
+		streamFirstChunkTimeout:         e.StreamFirstChunkTimeout,
+		streamIdleTimeout:               e.StreamIdleTimeout,
+		modelRetry:                      e.ModelRetry,
+		newDeltaPublisher:               e.NewDeltaPublisher,
 	}
 	defer s.releaseAttachments()
 	fail := func(cause error) error {
@@ -342,8 +345,9 @@ func (e *Engine) executeEpoch(
 		dynamicTools = true
 	}
 	snapshot = s.modelSnapshot()
-	hasHistory := hasSessionHistory(snapshot)
-	if !hasHistory && s.store != nil {
+	hasTools := len(run.Spec.Tools) > 0 || dynamicTools
+	mountHistory := hasSessionHistory(snapshot) || (snapshot.Policy.Version == contextbuilder.PolicyVersionV5 && hasTools)
+	if !mountHistory && s.store != nil {
 		page, err := s.store.ListSessionHistory(ctx, run.Lease(), 0, 1)
 		if err != nil {
 			switch {
@@ -357,10 +361,9 @@ func (e *Engine) executeEpoch(
 				return s.commitRetry(ctx, observation, err, time.Second*time.Duration(run.Attempt))
 			}
 		}
-		hasHistory = len(page.Items) > 0
+		mountHistory = len(page.Items) > 0
 	}
-	if _, exists := bindings[readStepResultTool]; !exists &&
-		(len(run.Spec.Tools) > 0 || dynamicTools || hasHistory) {
+	if _, exists := bindings[readStepResultTool]; !exists && (hasTools || mountHistory) {
 		binding, err := readStepResultBinding(s)
 		if err != nil {
 			return fail(err)
@@ -371,7 +374,7 @@ func (e *Engine) executeEpoch(
 	if len(tools) > 128 {
 		return fail(fmt.Errorf("tool count %d exceeds limit of 128", len(tools)))
 	}
-	if _, exists := bindings[listHistoryToolName]; !exists && len(tools) < 128 && hasHistory {
+	if _, exists := bindings[listHistoryToolName]; !exists && len(tools) < 128 && mountHistory {
 		binding, err := listHistoryBinding(s)
 		if err != nil {
 			return fail(err)

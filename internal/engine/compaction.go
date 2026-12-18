@@ -38,7 +38,7 @@ type Summarizer interface {
 
 func (s *execution) compactContext(
 	ctx context.Context, snapshot *contextbuilder.Snapshot, projection durable.ContextProjection,
-	counter contextbuilder.Counter, reactiveAttempt int, targetTokens, targetBytes int64,
+	counter contextbuilder.Counter, reactiveAttempt int, targetTokens, targetBytes int64, hardLimit bool,
 ) (durable.ContextProjection, error) {
 	rows := projection.Messages
 	if len(rows) == 0 {
@@ -77,7 +77,17 @@ func (s *execution) compactContext(
 	}
 
 	historicalCount := len(head)
-	cut := compactionCut(rows, counter, reactiveAttempt, targetTokens, targetBytes)
+	isV5 := snapshot.Policy.Version == contextbuilder.PolicyVersionV5
+	var cut int
+	if isV5 {
+		var err error
+		cut, err = compactionCutV5(rows, hardLimit || reactiveAttempt > 0)
+		if err != nil {
+			return projection, err
+		}
+	} else {
+		cut = compactionCut(rows, counter, reactiveAttempt, targetTokens, targetBytes)
+	}
 	firstKept := rows[len(rows)-1].Seq + 1
 	if cut < len(rows) {
 		firstKept = rows[cut].Seq
@@ -159,6 +169,9 @@ func (s *execution) compactContext(
 		(s.state.CompactedSkillPin == nil || latestSkillPin.Seq > s.state.CompactedSkillPin.Seq) {
 		s.state.CompactedSkillPin = latestSkillPin
 	}
+	if isV5 {
+		s.state.stageCompactedArtifacts(projection.FirstKeptSeq, firstKept, rows[:cut])
+	}
 	summary = s.redactor.RedactString(summary)
 	persistCtx, persistCancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
 	defer persistCancel()
@@ -178,6 +191,55 @@ func qualifySummaryStepID(prefix, id string) string {
 		return id
 	}
 	return prefix + id
+}
+
+// Keep the latest complete batch unless overflow forces us to summarize
+// the only remaining batch. Match durable's boundary checks on the compacted
+// prefix before billing; for partial cuts, rows[cut:] stays uncompacted.
+func compactionCutV5(rows []durable.SessionMessage, allowFull bool) (int, error) {
+	pending := make(map[string]bool)
+	cut := len(rows)
+	batches := 0
+	for i, row := range rows {
+		switch row.Role {
+		case "assistant":
+			if len(pending) != 0 {
+				if batches > 1 {
+					return cut, nil
+				}
+				return 0, durable.ErrConflict
+			}
+			cut = i
+			batches++
+			for _, call := range row.ToolCalls {
+				if call.ID == "" || pending[call.ID] {
+					if batches > 1 {
+						return cut, nil
+					}
+					return 0, durable.ErrConflict
+				}
+				pending[call.ID] = true
+			}
+		case "tool":
+			if !pending[row.ToolCallID] {
+				if batches > 1 {
+					return cut, nil
+				}
+				return 0, durable.ErrConflict
+			}
+			delete(pending, row.ToolCallID)
+		}
+	}
+	if len(pending) != 0 {
+		if batches > 1 {
+			return cut, nil
+		}
+		return 0, durable.ErrConflict
+	}
+	if allowFull && batches == 1 {
+		return len(rows), nil
+	}
+	return cut, nil
 }
 
 // Cut only at assistant boundaries with no pending tool results. Always retain

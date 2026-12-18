@@ -59,6 +59,7 @@ MaxDelay = "${env:WORKER_MODEL_RETRY_MAX_DELAY:30s}"
 
 [Compaction]
 MaxInputBytes = "${env:COMPACTION_MAX_INPUT_BYTES:65536}"
+ProactiveThresholdPct = "${env:COMPACTION_PROACTIVE_THRESHOLD_PCT:0}"
 
 # Pricing is frozen by the API in each Run. Do not add a [Pricing] section here;
 # legacy worker pricing configuration is rejected at startup.

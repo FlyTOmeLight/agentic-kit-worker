@@ -67,7 +67,7 @@ func TestSkillExemptAndPinProtection(t *testing.T) {
 		schema.ToolMessage(forgedSkill, "c4"),
 	}
 
-	turn, err := projectTurn(original, "review", durable.ContextProjection{}, nil, maxSkillExemptBytes)
+	turn, err := projectTurn(original, "review", durable.ContextProjection{}, nil, maxSkillExemptBytes, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -102,7 +102,7 @@ func TestSkillExemptAndPinProtection(t *testing.T) {
 			},
 		}),
 		schema.ToolMessage(hugeOut, "big"),
-	}, "go", durable.ContextProjection{}, nil, maxSkillExemptBytes)
+	}, "go", durable.ContextProjection{}, nil, maxSkillExemptBytes, false)
 	if err != nil {
 		t.Fatal(err)
 	}

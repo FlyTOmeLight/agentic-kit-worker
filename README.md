@@ -2,14 +2,18 @@
 
 独立部署的 Agent 执行进程。从 PostgreSQL 领取任务，用 Eino ADK `ChatModelAgent + Runner` 执行单 Agent ReAct。Eino 管理模型／工具循环、消息上下文和 checkpoint；平台保存 checkpoint、执行权与工具结果，进程重启后由其他实例接管。
 
-Worker 在 `go.mod` 中固定配套的 `agentic-kit-api` 版本（当前固定 `v0.18.0`），使用 Go 1.27.1、server-go v0.18.1 和 Eino v0.9.2。运行方式、模块认证与可选 `go work` 联合开发见 [API 启动说明](https://github.com/FlyTOmeLight/agentic-kit-api/blob/main/README.md)。
+Worker 在 `go.mod` 中固定配套的 `agentic-kit-api` 版本（当前固定 `v0.21.0`，本轮 `context-v5` 联合开发通过 `go.work` 使用包含新版构建器的本地 API），使用 Go 1.27.1、server-go v0.18.1 和 Eino v0.9.2。运行方式、模块认证与可选 `go work` 联合开发见 [API 启动说明](https://github.com/FlyTOmeLight/agentic-kit-api/blob/main/README.md)。
 私有 GitHub 模块的模块校验将关闭：`GONOSUMDB=github.com/FlyTOmeLight/*`（默认 Go 环境通过 `GOPRIVATE` 也能达到相同效果）。
 
 ## 项目结构
 
-Worker 在 `boundaryModel` 中用 API 的 `context-v4` 统一构建每次模型请求，真实工具定义和 steer 一起计入预算。它用 `cjk-weighted-v1` 估算 token，并随用量保存 `UsageAnchor`。下一轮输入估算增长时，可用上一轮实际 prompt token 加上估算增量判断是否提前压缩。
+Worker 在 `boundaryModel` 中按 Run 快照的 `context-v4` 或 `context-v5` 构建每次模型请求。无快照的旧 Run 继续使用 `context-v4`。真实工具定义和 steer 一起计入预算。它用 `cjk-weighted-v1` 估算 token，并随用量保存 `UsageAnchor`。下一轮输入估算增长时，可用上一轮实际 prompt token 加上估算增量判断是否提前压缩。
 
-接近预算时，Worker 先预览旧工具结果、缩短长参数，必要时用带步骤 ID 的短条替代旧结果。仍超过目标时，Worker 按完整工具批次保留近期消息，把较早的内容分块交给模型滚动摘要。每块沿用 Run 的冻结计价并单独记录用量。连续三次可归因的摘要失败会打开熔断器，计数随执行状态保存。摘要无法达到目标时，Worker 可从模型输入移除最早的完整轮次，保留原始目标、人工澄清或审核结果及 steer。
+`context-v5` 将静态系统指令、技能目录和摘要放在历史之前。历史之后的 `[Turn context]` 包含冻结记忆、文件索引和已提交压实游标之前的文件。新文件注记直接附在对应工具结果末尾，保留尾中的文件随工具结果展示。压实索引与游标绑定，接管时仅采用已提交的一代。启用业务工具、技能或工具集时，首轮就挂载 `read_step_result` 和 `list_history_messages`。后者仅在 128 个工具槽位仍有空位且没有同名自定义工具时添加。纯聊天首轮无历史时仍为零工具。
+
+达到主动阈值时，`context-v5` 优先保留最新完整工具批，每次构建最多尝试一次分块压缩计划。仅未达到软目标且仍在硬限内时可继续请求模型，避免反复改写旧工具结果。硬超限或供应方溢出时，只有一批完整工具也可全部压实，原始提问固定在历史前的 `query` 块。溢出、硬超限、摘要不可用或熔断时可逐级裁剪工具结果，再按需移除旧轮次。
+
+`context-v4` 接近预算时，Worker 先预览旧工具结果、缩短长参数，必要时用带步骤 ID 的短条替代旧结果。仍超过目标时，Worker 按完整工具批次保留近期消息，把较早的内容分块交给模型滚动摘要。每块沿用 Run 的冻结计价并单独记录用量。连续三次可归因的摘要失败会打开熔断器，计数随执行状态保存。摘要无法达到目标时，Worker 可从模型输入移除最早的完整轮次，保留原始目标、人工澄清或审核结果及 steer。
 
 供应方明确拒绝过长的上下文且没有返回用量时，Worker 清除该次派发标记，写入 `ModelOverflowRejected` 并缩小输入。主模型最多做五次溢出重试。达到输入下限、请求无法继续缩小或重试用完仍被拒绝时，Run 进入 `Failed`。
 
@@ -99,6 +103,7 @@ go run ./cmd/worker -log-config conf/server/logger.toml
 | Attachments.PDFEnabled | WORKER_ATTACHMENTS_PDF_ENABLED | false，开启后允许将 `document`（`application/pdf`）经 `--internal-validate-pdf` 隔离进程校验后以原生 PDF 形式直传模型 |
 | Attachments.TrustedModelOrigins | — | 可信 HTTPS 模型端点 Origin 白名单；`ArtifactDirectEnabled = true` 时必填，阻止私密附件发往未授权端点 |
 | Compaction.MaxInputBytes | COMPACTION_MAX_INPUT_BYTES | 65536，未配置模型窗口时用于提前触发字节压缩，0 表示沿用快照的字节阈值 |
+| Compaction.ProactiveThresholdPct | COMPACTION_PROACTIVE_THRESHOLD_PCT | 默认 0，按快照选用 `context-v5` 的 80% 或 `context-v4` 的 90%。可指定 50 到 95 的整数，对两种版本的 token 和字节阈值均生效 |
 | Evaluator.BaseURL / Evaluator.TokenEnv | SANDBOX_CENTER_URL / SANDBOX_CENTER_TOKEN_ENV | 可选，配置后启用沙箱 Goal 验收，空则保持 fail-closed |
 
 省略 `[Browser]` 或设置 `Enabled = false` 时，浏览器能力关闭。部署浏览器能力时，在 API 和每个消费同一队列的 Worker 配置中使用以下设置。

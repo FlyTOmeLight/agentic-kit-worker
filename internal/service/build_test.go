@@ -48,6 +48,16 @@ func TestNewEngineRejectsWorkerPricing(t *testing.T) {
 	}
 }
 
+func TestNewEngineCompactionThreshold(t *testing.T) {
+	for _, pct := range []int{0, 50, 80, 95} {
+		cfg := &config.Config{Compaction: config.CompactionConfig{ProactiveThresholdPct: pct}}
+		built, err := newEngine(cfg, nil)
+		if err != nil || built.CompactionProactiveThresholdPct != pct {
+			t.Fatalf("threshold=%d engine=%+v error=%v", pct, built, err)
+		}
+	}
+}
+
 func TestNewEngineMetricsPolicy(t *testing.T) {
 	first, err := newEngine(&config.Config{Metrics: config.MetricsConfig{MaxModels: 1}}, nil)
 	if err != nil || first.Metrics == nil {

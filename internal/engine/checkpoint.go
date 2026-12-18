@@ -38,8 +38,14 @@ type SummaryProgress struct {
 	RemainingFragment string `json:"remainingFragment,omitempty"`
 }
 
+type compactedArtifactIndex struct {
+	FirstKeptSeq int64                           `json:"firstKeptSeq"`
+	Files        []contextbuilder.FileIndexEntry `json:"files,omitempty"`
+}
+
 type State struct {
-	ArtifactFiles []contextbuilder.FileIndexEntry `json:"artifactFiles,omitempty"`
+	CompactedArtifacts []compactedArtifactIndex        `json:"compactedArtifacts,omitempty"`
+	ArtifactFiles      []contextbuilder.FileIndexEntry `json:"artifactFiles,omitempty"`
 
 	UsageAnchor                *UsageAnchor       `json:"usageAnchor,omitempty"`
 	SummaryConsecutiveFailures int                `json:"summaryConsecutiveFailures,omitempty"`
@@ -60,38 +66,70 @@ type State struct {
 	StreamFallback             bool               `json:"streamFallback,omitempty"`
 }
 
+// SaveState may have succeeded just before CompactRun failed. Only the
+// durable projection cursor can select which generation is visible.
+func (state *State) activeCompactedIndex(firstKeptSeq int64) compactedArtifactIndex {
+	var active compactedArtifactIndex
+	for _, entry := range state.CompactedArtifacts {
+		if entry.FirstKeptSeq <= firstKeptSeq && entry.FirstKeptSeq > active.FirstKeptSeq {
+			active = entry
+		}
+	}
+	return active
+}
+
+func (state *State) activeCompactedArtifacts(firstKeptSeq int64) []contextbuilder.FileIndexEntry {
+	return state.activeCompactedIndex(firstKeptSeq).Files
+}
+
+func (state *State) stageCompactedArtifacts(cursor, firstKept int64, head []durable.SessionMessage) {
+	active := state.activeCompactedIndex(cursor)
+	next := compactedArtifactIndex{FirstKeptSeq: firstKept, Files: active.Files}
+	for _, row := range head {
+		for _, artifact := range row.Artifacts {
+			next.Files = indexArtifact(next.Files, artifact)
+		}
+	}
+	state.CompactedArtifacts = nil
+	if active.FirstKeptSeq > 0 {
+		state.CompactedArtifacts = append(state.CompactedArtifacts, active)
+	}
+	state.CompactedArtifacts = append(state.CompactedArtifacts, next)
+}
+
 type execution struct {
 	adk.BaseChatModelAgentMiddleware
-	store                    *durable.Store
-	run                      *durable.Run
-	model                    model.BaseChatModel
-	state                    State
-	bindings                 map[string]Binding
-	hasTools                 bool
-	decision                 *durable.Message
-	pending                  *durable.Boundary
-	pendingSpawn             *durable.ChildSpawnRequest
-	retry                    bool
-	retryDelay               time.Duration
-	modelRetry               ModelRetryPolicy
-	toolError                error
-	summarizer               Summarizer
-	skillReader              SkillReader
-	memoryProposer           MemoryProposer
-	attachmentAccessor       AttachmentAccessor
-	attachmentsPolicy        AttachmentsPolicy
-	pdfValidator             PDFValidator
-	publicPDFClient          *http.Client
-	attachments              *attachmentCache
-	redactor                 *SecretRedactor
-	compactionMaxBytes       int
-	streamFirstChunkTimeout  time.Duration
-	streamIdleTimeout        time.Duration
-	newDeltaPublisher        func(context.Context) DeltaPublisher
-	snapshot                 *contextbuilder.Snapshot
-	lastEstimatedInputTokens int64
-	lastUsedUsageAnchor      bool
-	lastReactiveAttempt      int
+	store                           *durable.Store
+	run                             *durable.Run
+	model                           model.BaseChatModel
+	state                           State
+	bindings                        map[string]Binding
+	hasTools                        bool
+	decision                        *durable.Message
+	pending                         *durable.Boundary
+	pendingSpawn                    *durable.ChildSpawnRequest
+	retry                           bool
+	retryDelay                      time.Duration
+	modelRetry                      ModelRetryPolicy
+	toolError                       error
+	summarizer                      Summarizer
+	skillReader                     SkillReader
+	memoryProposer                  MemoryProposer
+	attachmentAccessor              AttachmentAccessor
+	attachmentsPolicy               AttachmentsPolicy
+	pdfValidator                    PDFValidator
+	publicPDFClient                 *http.Client
+	attachments                     *attachmentCache
+	redactor                        *SecretRedactor
+	compactionMaxBytes              int
+	compactionProactiveThresholdPct int
+	streamFirstChunkTimeout         time.Duration
+	streamIdleTimeout               time.Duration
+	newDeltaPublisher               func(context.Context) DeltaPublisher
+	snapshot                        *contextbuilder.Snapshot
+	lastEstimatedInputTokens        int64
+	lastUsedUsageAnchor             bool
+	lastReactiveAttempt             int
 }
 
 func (s *execution) encode() json.RawMessage {

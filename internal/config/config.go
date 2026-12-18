@@ -101,7 +101,8 @@ func (c PricingConfig) Validate() error {
 }
 
 type CompactionConfig struct {
-	MaxInputBytes int
+	MaxInputBytes         int
+	ProactiveThresholdPct int
 }
 
 type ModelRetryConfig struct {
@@ -240,6 +241,9 @@ func (cfg Config) Validate() error {
 				"Attachments.TrustedModelOrigins must list trusted HTTPS model origins when Attachments.ArtifactDirectEnabled is true",
 			)
 		}
+	}
+	if pct := cfg.Compaction.ProactiveThresholdPct; pct != 0 && (pct < 50 || pct > 95) {
+		return errors.New("Compaction.ProactiveThresholdPct must be 0 or between 50 and 95")
 	}
 	if cfg.Compaction.MaxInputBytes < 0 {
 		return errors.New("Compaction.MaxInputBytes must not be negative")
