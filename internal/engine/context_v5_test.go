@@ -20,17 +20,30 @@ func TestCompactionThresholdBySnapshot(t *testing.T) {
 		pct     int
 		trigger bool
 	}{
-		{contextbuilder.PolicyVersionV4, 0, false},
-		{contextbuilder.PolicyVersionV5, 0, true},
-		{contextbuilder.PolicyVersionV4, 80, true},
-		{contextbuilder.PolicyVersionV5, 95, false},
+		{version: contextbuilder.PolicyVersionV4, pct: 0, trigger: false},
+		{version: contextbuilder.PolicyVersionV5, pct: 0, trigger: true},
+		{version: contextbuilder.PolicyVersionV4, pct: 80, trigger: true},
+		{version: contextbuilder.PolicyVersionV5, pct: 95, trigger: false},
 	} {
-		s := &execution{run: &durable.Run{Spec: durable.Spec{Query: "query"}}, compactionProactiveThresholdPct: tc.pct,
+		s := &execution{
+			run: &durable.Run{Spec: durable.Spec{Query: "query"}}, compactionProactiveThresholdPct: tc.pct,
 			snapshot: &contextbuilder.Snapshot{Policy: contextbuilder.Policy{Version: tc.version}},
 		}
 		input := []*schema.Message{schema.UserMessage("query")}
 		for _, id := range []string{"early", "late"} {
-			input = append(input, schema.AssistantMessage("", []schema.ToolCall{{ID: id, Function: schema.FunctionCall{Name: "lookup", Arguments: "{}"}}}), schema.ToolMessage(strings.Repeat("data", 3000), id))
+			input = append(
+				input,
+				schema.AssistantMessage(
+					"",
+					[]schema.ToolCall{
+						{
+							ID:       id,
+							Function: schema.FunctionCall{Name: "lookup", Arguments: "{}"},
+						},
+					},
+				),
+				schema.ToolMessage(strings.Repeat("data", 3000), id),
+			)
 		}
 		_, full, _, err := s.prepareModelInput(t.Context(), input, nil, 0, 0, 0)
 		if err != nil {
@@ -76,7 +89,7 @@ func TestV5FullCutRequiresPairedIDs(t *testing.T) {
 	for _, tc := range []struct {
 		full bool
 		want int
-	}{{false, 0}, {true, 3}} {
+	}{{full: false, want: 0}, {full: true, want: 3}} {
 		if cut, err := compactionCutV5(rows, tc.full); err != nil || cut != tc.want {
 			t.Fatalf("full=%t cut=%d error=%v", tc.full, cut, err)
 		}
@@ -96,7 +109,10 @@ func TestV5ArtifactGenerationsAndVisibleCalls(t *testing.T) {
 		return durable.FileArtifact{Path: path, Action: action}
 	}
 	row := func(seq int64, id string, files ...durable.FileArtifact) durable.SessionMessage {
-		return durable.SessionMessage{Seq: seq, Message: durable.Message{Role: "tool", ToolCallID: id, Artifacts: files}}
+		return durable.SessionMessage{
+			Seq:     seq,
+			Message: durable.Message{Role: "tool", ToolCallID: id, Artifacts: files},
+		}
 	}
 	var state State
 	state.stageCompactedArtifacts(0, 3, []durable.SessionMessage{row(2, "a", file("/a", "written"))})

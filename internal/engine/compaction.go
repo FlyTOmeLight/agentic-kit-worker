@@ -273,7 +273,11 @@ func (s *execution) reconcilePendingCompaction(ctx context.Context) error {
 					s.state = previous
 					return saveErr
 				}
-				return s.store.RecordCompactionFailure(persistCtx, s.run.Lease(), s.redactor.RedactError(err))
+				return s.store.RecordCompactionFailure(
+					persistCtx,
+					s.run.Lease(),
+					s.redactor.RedactError(err),
+				)
 			}
 			return err
 		}

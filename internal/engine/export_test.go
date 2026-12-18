@@ -18,8 +18,10 @@ func PrepareProjectionForTest(t *testing.T, worker *Engine, run *durable.Run, me
 	if err != nil {
 		t.Fatal(err)
 	}
-	s := &execution{run: run, store: worker.Store, snapshot: snapshot, summarizer: worker.Summarizer,
-		redactor: NewSecretRedactor(), compactionProactiveThresholdPct: worker.CompactionProactiveThresholdPct}
+	s := &execution{
+		run: run, store: worker.Store, snapshot: snapshot, summarizer: worker.Summarizer,
+		redactor: NewSecretRedactor(), compactionProactiveThresholdPct: worker.CompactionProactiveThresholdPct,
+	}
 	if err := json.Unmarshal(run.State, &s.state); err != nil {
 		t.Fatal(err)
 	}

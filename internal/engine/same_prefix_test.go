@@ -190,16 +190,16 @@ func TestSamePrefixHTTPRejectionClassification(t *testing.T) {
 		body string
 		want int32
 	}{
-		{`{"error":{"message":"Unsupported parameter secret-value","param":"tool_choice"}}`, prefixUnsupported},
-		{`{"error":{"message":"Conversation roles must alternate user/assistant"}}`, prefixUnsupported},
-		{`{"error":{"code":"context_length_exceeded"}}`, prefixOverflow},
-		{`{"error":{"message":"invalid role order"},"choices":[{}],"choices":[]}`, 0},
-		{`{"error":{"message":"invalid role order"},"usage":{"total_tokens":5}}`, 0},
-		{`{"error":{"message":"invalid role order","usage":{"total_tokens":5}}}`, 0},
-		{`{"error":{"message":"invalid role order"},"total_tokens":5}`, 0},
-		{`{"error":{"message":"invalid role order"},"utp":{"output_text":"generated"}}`, 0},
-		{`{"error":{"message":"invalid model"},"echo":"invalid role order"}`, 0},
-		{`invalid role order`, 0},
+		{body: `{"error":{"message":"Unsupported parameter secret-value","param":"tool_choice"}}`, want: prefixUnsupported},
+		{body: `{"error":{"message":"Conversation roles must alternate user/assistant"}}`, want: prefixUnsupported},
+		{body: `{"error":{"code":"context_length_exceeded"}}`, want: prefixOverflow},
+		{body: `{"error":{"message":"invalid role order"},"choices":[{}],"choices":[]}`, want: 0},
+		{body: `{"error":{"message":"invalid role order"},"usage":{"total_tokens":5}}`, want: 0},
+		{body: `{"error":{"message":"invalid role order","usage":{"total_tokens":5}}}`, want: 0},
+		{body: `{"error":{"message":"invalid role order"},"total_tokens":5}`, want: 0},
+		{body: `{"error":{"message":"invalid role order"},"utp":{"output_text":"generated"}}`, want: 0},
+		{body: `{"error":{"message":"invalid model"},"echo":"invalid role order"}`, want: 0},
+		{body: `invalid role order`, want: 0},
 	} {
 		ctx, observed := observeModelAttempt(t.Context())
 		ObserveHTTP400Body(ctx, []byte(tc.body), "application/json", false)

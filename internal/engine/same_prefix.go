@@ -172,7 +172,9 @@ func (s *execution) samePrefixRequest(snapshot *contextbuilder.Snapshot, project
 	}
 	p := s.lastDispatched
 	if p == nil || digest == "" || p.ToolsDigest != digest || p.FirstKeptSeq != projection.FirstKeptSeq ||
-		p.SteerCount > len(s.state.Steers) || hasDirectMedia(p.Projected) || !p.covers(projection.Messages, cut) {
+		p.SteerCount > len(
+			s.state.Steers,
+		) || hasDirectMedia(p.Projected) || !p.covers(projection.Messages, cut) {
 		return nil
 	}
 	budget := snapshot.Budget

@@ -858,7 +858,10 @@ func indexArtifact(
 	})
 }
 
-func indexWorkspaceFile(previous []contextbuilder.FileIndexEntry, entry contextbuilder.FileIndexEntry) []contextbuilder.FileIndexEntry {
+func indexWorkspaceFile(
+	previous []contextbuilder.FileIndexEntry,
+	entry contextbuilder.FileIndexEntry,
+) []contextbuilder.FileIndexEntry {
 	files := make([]contextbuilder.FileIndexEntry, 1, min(len(previous)+1, contextbuilder.MaxFileIndexEntries))
 	files[0] = entry
 	for _, file := range previous {

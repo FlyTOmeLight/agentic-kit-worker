@@ -87,7 +87,11 @@ func TestV5WirePrefixAndToolDefinitions(t *testing.T) {
 		}
 	}))
 	defer server.Close()
-	config := durable.AgentConfig{Model: subAgentModelSpec("files", server.URL), MaxTurns: 8, Toolsets: []string{"filesystem"}}
+	config := durable.AgentConfig{
+		Model:    subAgentModelSpec("files", server.URL),
+		MaxTurns: 8,
+		Toolsets: []string{"filesystem"},
+	}
 	id, _ := createPublishedAgentFixture(t, store, "owner", "files", config)
 	worker := &engine.Engine{Store: store, Build: adapters.Build}
 	for _, query := range []string{"first query", "second query"} {
@@ -96,10 +100,19 @@ func TestV5WirePrefixAndToolDefinitions(t *testing.T) {
 		claim.Spec.Skills = []durable.SkillSnapshot{{Name: "review", EntryPath: "SKILL.md"}}
 		configureV5Snapshot(t, claim, func(snapshot *contextbuilder.Snapshot) {
 			snapshot.Materials.SystemInstruction = "fixed system"
-			snapshot.Materials.Skills = []contextbuilder.SkillSummary{{Name: "review", Description: "Review files", EntryPath: "SKILL.md"}}
-			snapshot.Materials.FileIndex = []contextbuilder.FileIndexEntry{{URI: "/seed", Source: "workspace", Action: "written"}}
+			snapshot.Materials.Skills = []contextbuilder.SkillSummary{
+				{Name: "review", Description: "Review files", EntryPath: "SKILL.md"},
+			}
+			snapshot.Materials.FileIndex = []contextbuilder.FileIndexEntry{
+				{URI: "/seed", Source: "workspace", Action: "written"},
+			}
 		})
-		if done := executeSubAgentRun(t, worker, claim); done.Status != durable.Completed || done.FirstKeptSeq != 0 {
+		if done := executeSubAgentRun(
+			t,
+			worker,
+			claim,
+		); done.Status != durable.Completed ||
+			done.FirstKeptSeq != 0 {
 			t.Fatalf("status=%s error=%s cursor=%d", done.Status, done.Error, done.FirstKeptSeq)
 		}
 	}
@@ -110,7 +123,10 @@ func TestV5WirePrefixAndToolDefinitions(t *testing.T) {
 	first, second := requests[0].Messages, requests[2].Messages
 	if len(first) != 4 || len(second) <= len(first) || !bytes.Contains(first[0], []byte("fixed system")) ||
 		!bytes.Contains(first[1], []byte("review")) || !bytes.Contains(first[2], []byte("[Turn context]")) ||
-		!bytes.Contains(second[2], []byte("first query")) || !bytes.Contains(second[len(second)-2], []byte("/seed")) ||
+		!bytes.Contains(
+			second[2],
+			[]byte("first query"),
+		) || !bytes.Contains(second[len(second)-2], []byte("/seed")) ||
 		!reflect.DeepEqual(first[:2], second[:2]) {
 		t.Fatalf("unexpected cross-run prefix: %s / %s", first, second)
 	}
@@ -138,34 +154,60 @@ func TestV5WirePrefixAndToolDefinitions(t *testing.T) {
 			var page struct {
 				Items []json.RawMessage `json:"items"`
 			}
-			if err := json.Unmarshal([]byte(tool.Content), &page); err != nil || len(page.Items) != 0 || !strings.Contains(tool.Content, `"items"`) {
+			if err := json.Unmarshal(
+				[]byte(tool.Content),
+				&page,
+			); err != nil || len(page.Items) != 0 ||
+				!strings.Contains(tool.Content, `"items"`) {
 				t.Fatalf("first history page=%s", tool.Content)
 			}
 			continue
 		}
-		want := fmt.Sprintf("\n"+`[workspace/accessible] written "file-%d.txt" "/workspace/project/file-%d.txt"`, i-1, i-1)
-		if !strings.HasSuffix(tool.Content, want) || strings.Count(tool.Content, "[workspace/accessible]") != 1 {
+		want := fmt.Sprintf(
+			"\n"+`[workspace/accessible] written "file-%d.txt" "/workspace/project/file-%d.txt"`,
+			i-1,
+			i-1,
+		)
+		if !strings.HasSuffix(tool.Content, want) ||
+			strings.Count(tool.Content, "[workspace/accessible]") != 1 {
 			t.Fatalf("request %d tool result=%q want suffix=%q", i, tool.Content, want)
 		}
 	}
 }
 
 // Record the same paired decision and tool rows used by the model boundary.
-func addV5Batch(t *testing.T, store *durable.Store, run *durable.Run, messages []*schema.Message, result string, names ...string) []*schema.Message {
+func addV5Batch(
+	t *testing.T,
+	store *durable.Store,
+	run *durable.Run,
+	messages []*schema.Message,
+	result string,
+	names ...string,
+) []*schema.Message {
 	t.Helper()
 	ctx, lease := t.Context(), run.Lease()
 	decision := durable.Message{Role: "assistant"}
 	var calls []schema.ToolCall
 	for _, name := range names {
-		decision.ToolCalls = append(decision.ToolCalls, durable.ToolCall{ID: name, Name: "lookup", Arguments: "{}"})
-		calls = append(calls, schema.ToolCall{ID: name, Function: schema.FunctionCall{Name: "lookup", Arguments: "{}"}})
+		decision.ToolCalls = append(
+			decision.ToolCalls,
+			durable.ToolCall{ID: name, Name: "lookup", Arguments: "{}"},
+		)
+		calls = append(
+			calls,
+			schema.ToolCall{ID: name, Function: schema.FunctionCall{Name: "lookup", Arguments: "{}"}},
+		)
 	}
 	if err := store.RecordDecision(ctx, lease, run.State, decision); err != nil {
 		t.Fatal(err)
 	}
 	messages = append(messages, schema.AssistantMessage("", calls))
 	for _, name := range names {
-		if _, err := store.BeginStep(ctx, lease, durable.StepIntent{ID: name, Policy: durable.ReadOnly}); err != nil {
+		if _, err := store.BeginStep(
+			ctx,
+			lease,
+			durable.StepIntent{ID: name, Policy: durable.ReadOnly},
+		); err != nil {
 			t.Fatal(err)
 		}
 		files := []durable.FileArtifact{{Path: "/" + name, Name: name, Action: "written"}}
@@ -190,10 +232,16 @@ func TestV5SingleBatchPressureAndFullCut(t *testing.T) {
 			body := strings.Repeat("evidence", 800)
 			input = addV5Batch(t, store, run, input, body, "a", "b")
 			summaries := 0
-			worker := &engine.Engine{Store: store, CompactionProactiveThresholdPct: 95, Summarizer: summaryFunc(func(ctx context.Context, req engine.SummaryInput) (string, error) {
-				summaries++
-				return "summary", chargeSummary(ctx, req, "summary")
-			})}
+			worker := &engine.Engine{
+				Store:                           store,
+				CompactionProactiveThresholdPct: 95,
+				Summarizer: summaryFunc(
+					func(ctx context.Context, req engine.SummaryInput) (string, error) {
+						summaries++
+						return "summary", chargeSummary(ctx, req, "summary")
+					},
+				),
+			}
 			initial, full, err := engine.PrepareProjectionForTest(t, worker, run, input, 0, 0)
 			if err != nil {
 				t.Fatal(err)
@@ -215,20 +263,30 @@ func TestV5SingleBatchPressureAndFullCut(t *testing.T) {
 				t.Fatal(err)
 			}
 			if mode == "proactive" {
-				if !reflect.DeepEqual(out, initial) || summaries != 0 || info.LadderPreviewed != 0 || info.DroppedRounds != 0 || run.FirstKeptSeq != 0 {
-					t.Fatalf("no-progress request changed: info=%+v summaries=%d cursor=%d", info, summaries, run.FirstKeptSeq)
+				if !reflect.DeepEqual(out, initial) || summaries != 0 || info.LadderPreviewed != 0 ||
+					info.DroppedRounds != 0 ||
+					run.FirstKeptSeq != 0 {
+					t.Fatalf(
+						"no-progress request changed: info=%+v summaries=%d cursor=%d",
+						info,
+						summaries,
+						run.FirstKeptSeq,
+					)
 				}
 				// Repeating the same request with the breaker open must allow the ladder.
 				run.State = json.RawMessage(`{"version":3,"summaryConsecutiveFailures":3}`)
 				_, degraded, err := engine.PrepareProjectionForTest(t, worker, run, input, 0, 0)
-				if err != nil || !degraded.SummaryBreakerOpen || degraded.LadderPreviewed == 0 || summaries != 0 {
+				if err != nil || !degraded.SummaryBreakerOpen || degraded.LadderPreviewed == 0 ||
+					summaries != 0 {
 					t.Fatalf("breaker fallback=%+v summaries=%d error=%v", degraded, summaries, err)
 				}
 				return
 			}
 			projection, err := store.CompactionContext(t.Context(), run.Lease())
-			if err != nil || projection.FirstKeptSeq == 0 || len(projection.Messages) != 0 || summaries == 0 ||
-				!containsMessage(out, "[Pinned label=\"query\"]\n"+run.Spec.Query) || containsMessage(out, body) {
+			if err != nil || projection.FirstKeptSeq == 0 || len(projection.Messages) != 0 ||
+				summaries == 0 ||
+				!containsMessage(out, "[Pinned label=\"query\"]\n"+run.Spec.Query) ||
+				containsMessage(out, body) {
 				t.Fatalf("full cut=%+v error=%v messages=%v", projection, err, out)
 			}
 			if mode == "hard limit" && !containsMessage(out, "source.png") {
@@ -260,13 +318,16 @@ func TestV5CompactedArtifactsAfterTakeover(t *testing.T) {
 	messages = addV5Batch(t, store, run, messages, firstResult, "head.txt")
 	messages = addV5Batch(t, store, run, messages, "two", "tail.txt")
 	summaries := 0
-	worker := &engine.Engine{Store: store, Summarizer: summaryFunc(func(ctx context.Context, req engine.SummaryInput) (string, error) {
-		summaries++
-		if len(req.Messages) != 2 || req.Messages[1].Content != firstResult {
-			t.Errorf("summary head=%+v", req.Messages)
-		}
-		return "summary", chargeSummary(ctx, req, "summary")
-	})}
+	worker := &engine.Engine{
+		Store: store,
+		Summarizer: summaryFunc(func(ctx context.Context, req engine.SummaryInput) (string, error) {
+			summaries++
+			if len(req.Messages) != 2 || req.Messages[1].Content != firstResult {
+				t.Errorf("summary head=%+v", req.Messages)
+			}
+			return "summary", chargeSummary(ctx, req, "summary")
+		}),
+	}
 	// Interrupt only the cursor update, after the generation and paid progress have been saved.
 	stop := errors.New("stop before CompactRun")
 	updates := store.DB().Callback().Update()
@@ -286,22 +347,32 @@ func TestV5CompactedArtifactsAfterTakeover(t *testing.T) {
 	}
 	run = expireSubAgentLease(t, store, run)
 	var saved engine.State
-	if err := json.Unmarshal(run.State, &saved); err != nil || run.FirstKeptSeq != 0 || len(saved.CompactedArtifacts) != 1 ||
-		len(saved.CompactedArtifacts[0].Files) != 1 || saved.CompactedArtifacts[0].Files[0].URI != "/head.txt" {
+	if err := json.Unmarshal(
+		run.State,
+		&saved,
+	); err != nil || run.FirstKeptSeq != 0 || len(saved.CompactedArtifacts) != 1 ||
+		len(saved.CompactedArtifacts[0].Files) != 1 ||
+		saved.CompactedArtifacts[0].Files[0].URI != "/head.txt" {
 		t.Fatalf("pending index=%+v cursor=%d error=%v", saved.CompactedArtifacts, run.FirstKeptSeq, err)
 	}
 	before, _, err := engine.PrepareProjectionForTest(t, worker, run, messages, 0, 0)
 	if err != nil || containsMessage(before, "[Turn context]") || len(before) < 5 ||
-		!strings.Contains(before[len(before)-3].Content, "/head.txt") || !strings.Contains(before[len(before)-1].Content, "/tail.txt") {
+		!strings.Contains(
+			before[len(before)-3].Content,
+			"/head.txt",
+		) || !strings.Contains(before[len(before)-1].Content, "/tail.txt") {
 		t.Fatalf("old projection=%v error=%v", before, err)
 	}
 	after, _, err := engine.PrepareProjectionForTest(t, worker, run, messages, 0, 1500)
-	if err != nil || summaries != 1 || run.FirstKeptSeq != saved.CompactedArtifacts[0].FirstKeptSeq || len(after) < 4 {
+	if err != nil || summaries != 1 || run.FirstKeptSeq != saved.CompactedArtifacts[0].FirstKeptSeq ||
+		len(after) < 4 {
 		t.Fatalf("new projection=%v calls=%d cursor=%d error=%v", after, summaries, run.FirstKeptSeq, err)
 	}
 	index := after[len(after)-3].Content
-	if !strings.Contains(index, "[Turn context]") || !strings.Contains(index, "/head.txt") || strings.Contains(index, "/tail.txt") ||
-		!strings.Contains(after[len(after)-1].Content, "/tail.txt") || after[len(after)-1].Role != schema.Tool {
+	if !strings.Contains(index, "[Turn context]") || !strings.Contains(index, "/head.txt") ||
+		strings.Contains(index, "/tail.txt") ||
+		!strings.Contains(after[len(after)-1].Content, "/tail.txt") ||
+		after[len(after)-1].Role != schema.Tool {
 		t.Fatalf("incorrect index/tail: %v", after)
 	}
 }
@@ -314,7 +385,13 @@ func TestV5ProactiveSoftTargetPreservesMemoryAndTurnContextUnderHardLimit(t *tes
 	}
 	seedFiles := []contextbuilder.FileIndexEntry{
 		{URI: "/workspace/spec.md", Name: "spec.md", Source: "workspace", Action: "written", Accessible: true},
-		{URI: "/workspace/notes.md", Name: "notes.md", Source: "workspace", Action: "written", Accessible: true},
+		{
+			URI:        "/workspace/notes.md",
+			Name:       "notes.md",
+			Source:     "workspace",
+			Action:     "written",
+			Accessible: true,
+		},
 	}
 
 	t.Run("no progress preserves memory and files intact", func(t *testing.T) {
@@ -328,9 +405,12 @@ func TestV5ProactiveSoftTargetPreservesMemoryAndTurnContextUnderHardLimit(t *tes
 		})
 		input := []*schema.Message{schema.UserMessage(run.Spec.Query)}
 		input = addV5Batch(t, store, run, input, strings.Repeat("payload", 600), "only")
-		worker := &engine.Engine{Store: store, Summarizer: summaryFunc(func(ctx context.Context, req engine.SummaryInput) (string, error) {
-			return "summary", chargeSummary(ctx, req, "summary")
-		})}
+		worker := &engine.Engine{
+			Store: store,
+			Summarizer: summaryFunc(func(ctx context.Context, req engine.SummaryInput) (string, error) {
+				return "summary", chargeSummary(ctx, req, "summary")
+			}),
+		}
 		initial, full, err := engine.PrepareProjectionForTest(t, worker, run, input, 0, 0)
 		if err != nil {
 			t.Fatal(err)
@@ -361,10 +441,13 @@ func TestV5ProactiveSoftTargetPreservesMemoryAndTurnContextUnderHardLimit(t *tes
 		input = addV5Batch(t, store, run, input, strings.Repeat("head", 500), "early")
 		input = addV5Batch(t, store, run, input, strings.Repeat("tail", 1200), "recent")
 		summaries := 0
-		worker := &engine.Engine{Store: store, Summarizer: summaryFunc(func(ctx context.Context, req engine.SummaryInput) (string, error) {
-			summaries++
-			return "compact summary", chargeSummary(ctx, req, "compact summary")
-		})}
+		worker := &engine.Engine{
+			Store: store,
+			Summarizer: summaryFunc(func(ctx context.Context, req engine.SummaryInput) (string, error) {
+				summaries++
+				return "compact summary", chargeSummary(ctx, req, "compact summary")
+			}),
+		}
 		_, full, err := engine.PrepareProjectionForTest(t, worker, run, input, 0, 0)
 		if err != nil {
 			t.Fatal(err)
@@ -379,9 +462,14 @@ func TestV5ProactiveSoftTargetPreservesMemoryAndTurnContextUnderHardLimit(t *tes
 			t.Fatal(err)
 		}
 		if summaries != 1 || len(info.OmittedSources) != 0 || info.LadderPreviewed != 0 {
-			t.Fatalf("expected single compaction with intact memory/files, summaries=%d info=%+v", summaries, info)
+			t.Fatalf(
+				"expected single compaction with intact memory/files, summaries=%d info=%+v",
+				summaries,
+				info,
+			)
 		}
-		if !containsMessage(got, memBlock.Content) || !containsMessage(got, "/workspace/spec.md") || !containsMessage(got, "/workspace/notes.md") {
+		if !containsMessage(got, memBlock.Content) || !containsMessage(got, "/workspace/spec.md") ||
+			!containsMessage(got, "/workspace/notes.md") {
 			t.Fatalf("TurnContext lost memory or files under hard limit: %v", got)
 		}
 	})
@@ -399,13 +487,16 @@ func TestV5ProactiveSoftTargetPreservesMemoryAndTurnContextUnderHardLimit(t *tes
 		input = addV5Batch(t, store, run, input, strings.Repeat("head", 500), "early")
 		input = addV5Batch(t, store, run, input, strings.Repeat("tail", 500), "recent")
 		summaries := 0
-		worker := &engine.Engine{Store: store, Summarizer: summaryFunc(func(ctx context.Context, req engine.SummaryInput) (string, error) {
-			summaries++
-			if err := chargeSummary(ctx, req, ""); err != nil {
-				return "", err
-			}
-			return "", errors.New("summarizer returned an unstructured or too short summary")
-		})}
+		worker := &engine.Engine{
+			Store: store,
+			Summarizer: summaryFunc(func(ctx context.Context, req engine.SummaryInput) (string, error) {
+				summaries++
+				if err := chargeSummary(ctx, req, ""); err != nil {
+					return "", err
+				}
+				return "", errors.New("summarizer returned an unstructured or too short summary")
+			}),
+		}
 		initial, full, err := engine.PrepareProjectionForTest(t, worker, run, input, 0, 0)
 		if err != nil {
 			t.Fatal(err)
@@ -417,8 +508,14 @@ func TestV5ProactiveSoftTargetPreservesMemoryAndTurnContextUnderHardLimit(t *tes
 		if err != nil {
 			t.Fatal(err)
 		}
-		if summaries != 1 || info.SummaryBreakerOpen || len(info.OmittedSources) != 0 || info.LadderPreviewed != 0 || !reflect.DeepEqual(got, initial) {
-			t.Fatalf("soft summary failure below breaker should keep prefix intact: summaries=%d info=%+v", summaries, info)
+		if summaries != 1 || info.SummaryBreakerOpen || len(info.OmittedSources) != 0 ||
+			info.LadderPreviewed != 0 ||
+			!reflect.DeepEqual(got, initial) {
+			t.Fatalf(
+				"soft summary failure below breaker should keep prefix intact: summaries=%d info=%+v",
+				summaries,
+				info,
+			)
 		}
 	})
 }

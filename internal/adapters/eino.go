@@ -149,7 +149,8 @@ func (t retryAfterTransport) RoundTrip(req *http.Request) (*http.Response, error
 	resp, err := (traceTransport{base: t.base}).RoundTrip(req)
 	if resp != nil {
 		engine.ObserveHTTPStatus(req.Context(), resp.StatusCode)
-		if first && err == nil && resp.StatusCode == http.StatusBadRequest && req.Context().Value(prefixRequestKey{}) == true {
+		if first && err == nil && resp.StatusCode == http.StatusBadRequest &&
+			req.Context().Value(prefixRequestKey{}) == true {
 			body, unsafe := inspect429Body(resp)
 			engine.ObserveHTTP400Body(req.Context(), body, resp.Header.Get("Content-Type"), unsafe)
 		}

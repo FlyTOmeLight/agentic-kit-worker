@@ -698,7 +698,9 @@ func SanitizedHTTPErrorBody(status int, contentType string, rawBody []byte) []by
 				)
 			}
 			if hasSamePrefixRejectionPhrase(structured) {
-				return []byte(`{"error":{"message":"same_prefix_unsupported","type":"invalid_request_error","code":"same_prefix_unsupported"}}`)
+				return []byte(
+					`{"error":{"message":"same_prefix_unsupported","type":"invalid_request_error","code":"same_prefix_unsupported"}}`,
+				)
 			}
 		}
 		return []byte(`{"error":{"message":"model request rejected","type":"invalid_request_error"}}`)

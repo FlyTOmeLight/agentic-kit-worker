@@ -355,7 +355,8 @@ func (e *Engine) executeEpoch(
 	}
 	snapshot = s.modelSnapshot()
 	hasTools := len(run.Spec.Tools) > 0 || dynamicTools
-	mountHistory := hasSessionHistory(snapshot) || (snapshot.Policy.Version == contextbuilder.PolicyVersionV5 && hasTools)
+	mountHistory := hasSessionHistory(snapshot) ||
+		(snapshot.Policy.Version == contextbuilder.PolicyVersionV5 && hasTools)
 	if !mountHistory && s.store != nil {
 		page, err := s.store.ListSessionHistory(ctx, run.Lease(), 0, 1)
 		if err != nil {

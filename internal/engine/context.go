@@ -351,7 +351,9 @@ func projectTurn(
 	return out, nil
 }
 
-func (turn projectedTurn) liveArtifactFiles(projection durable.ContextProjection) map[string][]contextbuilder.FileIndexEntry {
+func (turn projectedTurn) liveArtifactFiles(
+	projection durable.ContextProjection,
+) map[string][]contextbuilder.FileIndexEntry {
 	var files map[string][]contextbuilder.FileIndexEntry
 	for _, row := range projection.Messages {
 		if row.Seq < projection.FirstKeptSeq || row.Role != "tool" || len(row.Artifacts) == 0 ||
@@ -484,7 +486,9 @@ func (s *execution) prepareModelInputWithProjection(
 		if s.snapshot != nil && len(attachments) > 0 &&
 			(len(turn.messages) == 0 || len(turn.messages[0].Attachments) == 0) {
 			if isV5 {
-				in.FileIndex = append(appendAttachmentFiles(nil, s.run.Spec.Attachments), in.FileIndex...)
+				in.FileIndex = append(
+					appendAttachmentFiles(nil, s.run.Spec.Attachments),
+					in.FileIndex...)
 			} else {
 				files := append([]contextbuilder.FileIndexEntry(nil), in.FileIndex...)
 				in.FileIndex = appendAttachmentFiles(files, s.run.Spec.Attachments)

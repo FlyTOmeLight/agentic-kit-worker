@@ -48,7 +48,8 @@ func TestCompactionSamePrefix(t *testing.T) {
 				}
 				return
 			}
-			if err != nil || !cfg.Compaction.SamePrefixEnabled || cfg.Compaction.SamePrefixToolChoice != choice {
+			if err != nil || !cfg.Compaction.SamePrefixEnabled ||
+				cfg.Compaction.SamePrefixToolChoice != choice {
 				t.Fatalf("compaction=%+v error=%v", cfg.Compaction, err)
 			}
 		})

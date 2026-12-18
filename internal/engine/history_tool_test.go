@@ -271,7 +271,8 @@ func TestListHistoryMountRespectsHistorySlotsAndNames(t *testing.T) {
 			url, calls := subAgentModelServer(
 				t,
 				func(_ int, request subAgentModelRequest) subAgentModelReply {
-					if request.hasTool(delegateTool) != tc.delegate || len(request.Tools) != tc.wantCount ||
+					if request.hasTool(delegateTool) != tc.delegate ||
+						len(request.Tools) != tc.wantCount ||
 						request.hasTool(durable.ListHistoryMessagesToolName) != tc.wantList ||
 						request.hasTool(durable.ReadStepResultToolName) != tc.wantRead {
 						t.Errorf(
@@ -294,7 +295,11 @@ func TestListHistoryMountRespectsHistorySlotsAndNames(t *testing.T) {
 					return subAgentModelReply{content: "done"}
 				},
 			)
-			config := durable.AgentConfig{Model: subAgentModelSpec("tools", url), MaxTurns: 3, SelfDelegate: tc.delegate}
+			config := durable.AgentConfig{
+				Model:        subAgentModelSpec("tools", url),
+				MaxTurns:     3,
+				SelfDelegate: tc.delegate,
+			}
 			for i := range tc.staticCount {
 				name := fmt.Sprintf("static_%03d", i)
 				if tc.ownHistoryTool {
