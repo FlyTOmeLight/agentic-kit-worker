@@ -91,6 +91,7 @@ type modelAttempt struct {
 	roundTrips        atomic.Int32
 	statusCode        atomic.Int32
 	retryAfter        atomic.Int64
+	http400           atomic.Int32
 	http429           atomic.Pointer[http429Body]
 }
 

@@ -377,7 +377,12 @@ func (m *boundaryModel) call(
 			if callErr != nil && !components.IsCallbacksEnabled(m.BaseChatModel) {
 				msg = nil
 			}
-			return m.complete(callParent, msg, callErr)
+			response, completeErr := m.complete(callParent, msg, callErr)
+			if completeErr == nil {
+				s.lastDispatched = s.preparedPrefix
+			}
+			s.preparedPrefix = nil
+			return response, completeErr
 		}
 		marker := s.state.InflightModel
 		s.state.InflightModel = nil
@@ -446,6 +451,9 @@ func (m *boundaryModel) prepareAttempt(
 	opts ...model.Option,
 ) ([]*schema.Message, *OutboundMedia, *durable.ContextInfo, error) {
 	s := m.execution
+	if err := s.reconcilePendingCompaction(ctx); err != nil {
+		return nil, nil, nil, err
+	}
 	if s.state.Turn >= s.run.Spec.MaxTurns {
 		return nil, nil, nil, fmt.Errorf("model turn limit exceeded: %d", s.run.Spec.MaxTurns)
 	}
@@ -844,16 +852,20 @@ func indexArtifact(
 	previous []contextbuilder.FileIndexEntry,
 	artifact durable.FileArtifact,
 ) []contextbuilder.FileIndexEntry {
-	files := make([]contextbuilder.FileIndexEntry, 1, min(len(previous)+1, contextbuilder.MaxFileIndexEntries))
-	files[0] = contextbuilder.FileIndexEntry{
+	return indexWorkspaceFile(previous, contextbuilder.FileIndexEntry{
 		URI: artifact.Path, Name: artifact.Name, MediaType: artifact.MediaType, SizeBytes: artifact.SizeBytes,
 		Source: "workspace", Action: artifact.Action, Accessible: true,
-	}
+	})
+}
+
+func indexWorkspaceFile(previous []contextbuilder.FileIndexEntry, entry contextbuilder.FileIndexEntry) []contextbuilder.FileIndexEntry {
+	files := make([]contextbuilder.FileIndexEntry, 1, min(len(previous)+1, contextbuilder.MaxFileIndexEntries))
+	files[0] = entry
 	for _, file := range previous {
 		if len(files) == contextbuilder.MaxFileIndexEntries {
 			break
 		}
-		if file.URI != artifact.Path {
+		if file.URI != entry.URI {
 			files = append(files, file)
 		}
 	}

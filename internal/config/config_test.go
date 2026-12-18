@@ -34,6 +34,27 @@ func decodeConfig(t *testing.T, path string) (Config, error) {
 	return cfg, cfg.Validate()
 }
 
+func TestCompactionSamePrefix(t *testing.T) {
+	t.Setenv("DATABASE_URL", "postgres://localhost/db")
+	path := filepath.Join("..", "..", "conf", "server", "config.toml")
+	for _, choice := range []string{"", "none", "auto", "required", "NONE", " none"} {
+		t.Run(choice, func(t *testing.T) {
+			t.Setenv("COMPACTION_SAME_PREFIX_ENABLED", "true")
+			t.Setenv("COMPACTION_SAME_PREFIX_TOOL_CHOICE", choice)
+			cfg, err := decodeConfig(t, path)
+			if choice != "" && choice != "none" {
+				if err == nil || !strings.Contains(err.Error(), "Compaction.SamePrefixToolChoice") {
+					t.Fatalf("unexpected validation error: %v", err)
+				}
+				return
+			}
+			if err != nil || !cfg.Compaction.SamePrefixEnabled || cfg.Compaction.SamePrefixToolChoice != choice {
+				t.Fatalf("compaction=%+v error=%v", cfg.Compaction, err)
+			}
+		})
+	}
+}
+
 func TestCompactionProactiveThresholdPct(t *testing.T) {
 	t.Setenv("DATABASE_URL", "postgres://localhost/db")
 	path := filepath.Join("..", "..", "conf", "server", "config.toml")

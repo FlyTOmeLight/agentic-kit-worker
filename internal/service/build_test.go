@@ -48,6 +48,15 @@ func TestNewEngineRejectsWorkerPricing(t *testing.T) {
 	}
 }
 
+func TestNewEngineSamePrefix(t *testing.T) {
+	for _, configValue := range []config.CompactionConfig{{}, {SamePrefixEnabled: true}, {SamePrefixEnabled: true, SamePrefixToolChoice: "none"}} {
+		built, err := newEngine(&config.Config{Compaction: configValue}, nil)
+		if err != nil || built.CompactionSamePrefixEnabled != configValue.SamePrefixEnabled || built.CompactionSamePrefixToolChoice != configValue.SamePrefixToolChoice {
+			t.Fatalf("config=%+v engine=%+v error=%v", configValue, built, err)
+		}
+	}
+}
+
 func TestNewEngineCompactionThreshold(t *testing.T) {
 	for _, pct := range []int{0, 50, 80, 95} {
 		cfg := &config.Config{Compaction: config.CompactionConfig{ProactiveThresholdPct: pct}}

@@ -161,6 +161,8 @@ func newEngine(cfg *config.Config, store *durable.Store) (*engine.Engine, error)
 		PDFValidator:                    engine.NewSubprocessPDFValidator(),
 		CompactionMaxBytes:              cfg.Compaction.MaxInputBytes,
 		CompactionProactiveThresholdPct: cfg.Compaction.ProactiveThresholdPct,
+		CompactionSamePrefixEnabled:     cfg.Compaction.SamePrefixEnabled,
+		CompactionSamePrefixToolChoice:  cfg.Compaction.SamePrefixToolChoice,
 		StreamFirstChunkTimeout:         cfg.Worker.StreamFirstChunkTimeout,
 		StreamIdleTimeout:               cfg.Worker.StreamIdleTimeout,
 	}, nil

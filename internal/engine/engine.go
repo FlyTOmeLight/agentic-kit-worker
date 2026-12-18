@@ -82,6 +82,8 @@ type Engine struct {
 	PublicPDFClient                 *http.Client
 	CompactionMaxBytes              int
 	CompactionProactiveThresholdPct int
+	CompactionSamePrefixEnabled     bool
+	CompactionSamePrefixToolChoice  string
 	StreamFirstChunkTimeout         time.Duration
 	StreamIdleTimeout               time.Duration
 	NewDeltaPublisher               func(context.Context) DeltaPublisher
@@ -200,6 +202,8 @@ func (e *Engine) executeEpoch(
 		redactor:                        NewSecretRedactor(),
 		compactionMaxBytes:              e.CompactionMaxBytes,
 		compactionProactiveThresholdPct: e.CompactionProactiveThresholdPct,
+		compactionSamePrefixEnabled:     e.CompactionSamePrefixEnabled,
+		compactionSamePrefixToolChoice:  e.CompactionSamePrefixToolChoice,
 		streamFirstChunkTimeout:         e.StreamFirstChunkTimeout,
 		streamIdleTimeout:               e.StreamIdleTimeout,
 		modelRetry:                      e.ModelRetry,
@@ -241,6 +245,11 @@ func (e *Engine) executeEpoch(
 	}
 	if err := s.checkPricing(ctx); err != nil {
 		return fail(err)
+	}
+	// Finish paid work even if the replacement worker cannot build the current
+	// tool catalog. The model boundary also reconciles before consuming steers.
+	if err := s.reconcilePendingCompaction(ctx); err != nil {
+		return err
 	}
 	llm, bindings, err := e.Build(ctx, e.Store, run.Spec)
 	if err != nil {

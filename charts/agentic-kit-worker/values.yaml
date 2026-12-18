@@ -83,6 +83,8 @@ applicationConfig: |
   [Compaction]
   MaxInputBytes = "${env:COMPACTION_MAX_INPUT_BYTES:65536}"
   ProactiveThresholdPct = "${env:COMPACTION_PROACTIVE_THRESHOLD_PCT:0}"
+  SamePrefixEnabled = "${env:COMPACTION_SAME_PREFIX_ENABLED:false}"
+  SamePrefixToolChoice = "${env:COMPACTION_SAME_PREFIX_TOOL_CHOICE:}"
 
   [ControlPlane]
   BaseURL = "${env:AGENTIC_API_URL:}"

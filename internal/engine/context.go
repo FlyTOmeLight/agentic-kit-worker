@@ -461,6 +461,7 @@ func (s *execution) prepareModelInputWithProjection(
 		})
 	}
 
+	toolsDigest := s.prefixToolsDigest(snapshot, in.FrozenMaterials.Tools)
 	original := s.currentRunMessages(stateMessages)
 	query := s.run.Spec.Query
 	attachments := contextAttachments(s.run.Spec.Attachments)
@@ -604,6 +605,7 @@ func (s *execution) prepareModelInputWithProjection(
 			targetTokens,
 			targetBytes,
 			errors.Is(err, contextbuilder.ErrBudgetExceeded),
+			toolsDigest, byteTrigger,
 		)
 		if compactErr != nil {
 			return nil, nil, nil, 0, compactErr
@@ -686,7 +688,10 @@ func (s *execution) prepareModelInputWithProjection(
 	s.lastEstimatedInputTokens = result.Usage.InputTokens
 	s.lastUsedUsageAnchor = usedAnchor
 	s.lastReactiveAttempt = reactiveAttempt
-	return turn.render(result.Messages), result.Messages, info, result.Usage.InputTokens, nil
+	rendered := turn.render(result.Messages)
+	s.preparedPrefix = s.capturePrefix(projection, result, rendered, tools, toolsDigest, len(turn.messages),
+		in.AllowDropCurrentRounds || skillDegraded(result.Messages, skillHint))
+	return rendered, result.Messages, info, result.Usage.InputTokens, nil
 }
 
 func buildWithSkillFallback(in contextbuilder.BuildInput, reloadHint string) (contextbuilder.BuildResult, error) {

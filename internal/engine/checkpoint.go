@@ -43,9 +43,23 @@ type compactedArtifactIndex struct {
 	Files        []contextbuilder.FileIndexEntry `json:"files,omitempty"`
 }
 
-type State struct {
-	CompactedArtifacts []compactedArtifactIndex        `json:"compactedArtifacts,omitempty"`
+// PendingCompaction is stored in the same transaction as a paid, validated summary.
+// Recovery needs no model, current tool catalog, steering input or planner settings.
+type PendingCompaction struct {
+	SourceFirstKeptSeq int64                           `json:"sourceFirstKeptSeq"`
+	TargetFirstKeptSeq int64                           `json:"targetFirstKeptSeq"`
+	Summary            string                          `json:"summary"`
+	Strategy           string                          `json:"strategy"`
+	InteractionPins    []compactedPin                  `json:"interactionPins,omitempty"`
+	SkillPin           *compactedSkillPin              `json:"skillPin,omitempty"`
 	ArtifactFiles      []contextbuilder.FileIndexEntry `json:"artifactFiles,omitempty"`
+}
+
+type State struct {
+	PendingCompaction        *PendingCompaction              `json:"pendingCompaction,omitempty"`
+	SamePrefixDisabledForRun bool                            `json:"samePrefixDisabledForRun,omitempty"`
+	CompactedArtifacts       []compactedArtifactIndex        `json:"compactedArtifacts,omitempty"`
+	ArtifactFiles            []contextbuilder.FileIndexEntry `json:"artifactFiles,omitempty"`
 
 	UsageAnchor                *UsageAnchor       `json:"usageAnchor,omitempty"`
 	SummaryConsecutiveFailures int                `json:"summaryConsecutiveFailures,omitempty"`
@@ -83,12 +97,25 @@ func (state *State) activeCompactedArtifacts(firstKeptSeq int64) []contextbuilde
 }
 
 func (state *State) stageCompactedArtifacts(cursor, firstKept int64, head []durable.SessionMessage) {
-	active := state.activeCompactedIndex(cursor)
-	next := compactedArtifactIndex{FirstKeptSeq: firstKept, Files: active.Files}
+	state.stageCompactedArtifactsWithFiles(cursor, firstKept, compactedFiles(head))
+}
+
+func compactedFiles(head []durable.SessionMessage) []contextbuilder.FileIndexEntry {
+	var files []contextbuilder.FileIndexEntry
 	for _, row := range head {
 		for _, artifact := range row.Artifacts {
-			next.Files = indexArtifact(next.Files, artifact)
+			files = indexArtifact(files, artifact)
 		}
+	}
+	return files
+}
+
+func (state *State) stageCompactedArtifactsWithFiles(cursor, firstKept int64, files []contextbuilder.FileIndexEntry) {
+	active := state.activeCompactedIndex(cursor)
+	next := compactedArtifactIndex{FirstKeptSeq: firstKept, Files: active.Files}
+	// The pending list is already deduplicated and newest first.
+	for i := len(files) - 1; i >= 0; i-- {
+		next.Files = indexWorkspaceFile(next.Files, files[i])
 	}
 	state.CompactedArtifacts = nil
 	if active.FirstKeptSeq > 0 {
@@ -123,6 +150,10 @@ type execution struct {
 	redactor                        *SecretRedactor
 	compactionMaxBytes              int
 	compactionProactiveThresholdPct int
+	compactionSamePrefixEnabled     bool
+	compactionSamePrefixToolChoice  string
+	preparedPrefix                  *dispatchedPrefix
+	lastDispatched                  *dispatchedPrefix
 	streamFirstChunkTimeout         time.Duration
 	streamIdleTimeout               time.Duration
 	newDeltaPublisher               func(context.Context) DeltaPublisher

@@ -11,7 +11,11 @@ Worker 在 `boundaryModel` 中按 Run 快照的 `context-v4` 或 `context-v5` �
 
 `context-v5` 将静态系统指令、技能目录和摘要放在历史之前。历史之后的 `[Turn context]` 包含冻结记忆、文件索引和已提交压实游标之前的文件。新文件注记直接附在对应工具结果末尾，保留尾中的文件随工具结果展示。压实索引与游标绑定，接管时仅采用已提交的一代。启用业务工具、技能或工具集时，首轮就挂载 `read_step_result` 和 `list_history_messages`。后者仅在 128 个工具槽位仍有空位且没有同名自定义工具时添加。纯聊天首轮无历史时仍为零工具。
 
-达到主动阈值时，`context-v5` 优先保留最新完整工具批，每次构建最多尝试一次分块压缩计划。仅未达到软目标且仍在硬限内时可继续请求模型，避免反复改写旧工具结果。硬超限或供应方溢出时，只有一批完整工具也可全部压实，原始提问固定在历史前的 `query` 块。溢出、硬超限、摘要不可用或熔断时可逐级裁剪工具结果，再按需移除旧轮次。
+达到主动阈值时，`context-v5` 优先保留最新完整工具批，每次构建最多尝试一次压缩计划。仅未达到软目标且仍在硬限内时可继续请求模型，避免反复改写旧工具结果。硬超限或供应方溢出时，只有一批完整工具也可全部压实，原始提问固定在历史前的 `query` 块。溢出、硬超限、摘要不可用或熔断时可逐级裁剪工具结果，再按需移除旧轮次。
+
+开启 `SamePrefixEnabled` 后，纯文本、无召回 Memory 的 `context-v5` Run 可复用上一轮成功主请求的消息和工具定义，在末尾追加一条交接摘要指令（Track A）。Worker 核对游标、工具定义、待压实消息序号和调用 ID，并按实际输入预算检查剩余空间。直传媒体、召回 Memory、无上轮实发记录、裁剪后覆盖不全、已有分块进度、响应式溢出或空间不足时直接按原有方式分块摘要（Track B）。实发快照只驻留在当前进程。
+
+Track A 在用量事务中保存通过校验的 `PendingCompaction`，接管时先提交摘要、固定块和对应文件索引，再读取新 steer。拒答、调用工具或缺少指定标题的响应照常计费，同事务关闭本 Run 的 Track A。明确的 HTTP 400 角色顺序或 `tool_choice` 不兼容也会关闭本 Run 的 Track A。Worker 记录 `CompactionFallback` 日志，重新检查计价和预算后才会派发 Track B。两轨均软失败只计一次，未知消费仍进入 `Blocked`。
 
 `context-v4` 接近预算时，Worker 先预览旧工具结果、缩短长参数，必要时用带步骤 ID 的短条替代旧结果。仍超过目标时，Worker 按完整工具批次保留近期消息，把较早的内容分块交给模型滚动摘要。每块沿用 Run 的冻结计价并单独记录用量。连续三次可归因的摘要失败会打开熔断器，计数随执行状态保存。摘要无法达到目标时，Worker 可从模型输入移除最早的完整轮次，保留原始目标、人工澄清或审核结果及 steer。
 
@@ -104,6 +108,8 @@ go run ./cmd/worker -log-config conf/server/logger.toml
 | Attachments.TrustedModelOrigins | — | 可信 HTTPS 模型端点 Origin 白名单；`ArtifactDirectEnabled = true` 时必填，阻止私密附件发往未授权端点 |
 | Compaction.MaxInputBytes | COMPACTION_MAX_INPUT_BYTES | 65536，未配置模型窗口时用于提前触发字节压缩，0 表示沿用快照的字节阈值 |
 | Compaction.ProactiveThresholdPct | COMPACTION_PROACTIVE_THRESHOLD_PCT | 默认 0，按快照选用 `context-v5` 的 80% 或 `context-v4` 的 90%。可指定 50 到 95 的整数，对两种版本的 token 和字节阈值均生效 |
+| Compaction.SamePrefixEnabled | COMPACTION_SAME_PREFIX_ENABLED | false，按 Worker 灰度开启纯文本、无召回 Memory 的 `context-v5` 同前缀摘要 |
+| Compaction.SamePrefixToolChoice | COMPACTION_SAME_PREFIX_TOOL_CHOICE | 默认空字符串，沿用主请求省略 `tool_choice`。仅另允许 `none`，有工具时显式禁止调用 |
 | Evaluator.BaseURL / Evaluator.TokenEnv | SANDBOX_CENTER_URL / SANDBOX_CENTER_TOKEN_ENV | 可选，配置后启用沙箱 Goal 验收，空则保持 fail-closed |
 
 省略 `[Browser]` 或设置 `Enabled = false` 时，浏览器能力关闭。部署浏览器能力时，在 API 和每个消费同一队列的 Worker 配置中使用以下设置。
@@ -131,6 +137,8 @@ Worker 从持久化 Run 恢复 W3C 父上下文，关联模型轮次、摘要、
 
 `agentic_worker_model_tokens_total` 为进程内尽力而为的运维吞吐量指标，在模型与摘要用量提交后按 `model`、`kind` 和 `token_type` 累计 token，可用 `rate(agentic_worker_model_tokens_total[5m])` 查询每秒吞吐量（权威计费账本仍以 PostgreSQL `durable_usage` 为准）。`kind` 为主模型 `model` 或压缩摘要 `summary`；`token_type` 为未命中缓存的 `input`、命中缓存的 `cached_input`、包含推理 token 的 `output`，以及 `TotalTokens` 超出输入输出明细之和时的 `unknown`。模型标签优先取冻结计价快照中的名称，其次取 Run 的模型名称。启动时会为关键告警目标标签（`insufficient_quota`、`http_429`、`claim error`、`lease_lost`、`model="other"` 及显式配置的 `AllowedModels` 四类 `token_type`）预置 `0` 值；在 Prometheus 完成进程启动后的首次基线抓取后，后续首次事件即可触发 `increase()`（若事件发生在首次抓取之前，仍受 Prometheus 新序列首样本限制，需后续增量或开启 `created_timestamp` 零值接入）。
 
+同一时间窗口内按模型与 `kind` 聚合，缓存命中率为 `cached_input / (input + cached_input)`，分母为 0 时忽略。灰度前后对比 `kind="summary"` 的命中率、每次成功压缩的费用和调用次数，并结合 `worker.summary.call` 耗时与 `CompactionFallback` 日志评估收益。指标包含两轨，区分灰度组时按 Worker 部署分组。
+
 可在 `[Metrics]` 中通过 `AllowedModels` 设置模型名白名单。白名单为空时，每个 Worker 实例跟踪最先见到的 `MaxModels` 个有效模型名，默认 64，配置范围为 0 到 256，0 使用默认值。模型名去首尾空白后须为 1 到 128 个 ASCII 字母、数字或 `._:/@-` 字符。空模型名归入 `unknown`，非法模型名、保留名 `other` 和 `unknown`、白名单外或超出上限的名称归入 `other`。
 
 ### 模型计价
@@ -155,7 +163,10 @@ API 主程序提交任务的总期限为 24 小时，包括等待澄清；默认
 
 ## 验证重启恢复
 
+在 Worker 仓库执行跨进程测试时，显式导出当前 `go.work` 的绝对路径。这样切换到 API 目录构建测试二进制的子进程也会使用同一组依赖。
+
 ```bash
+export GOWORK="$(go env GOWORK)"
 export TEST_DATABASE_URL='postgres://agentic:agentic_local@127.0.0.1:55432/agentic?sslmode=disable'
 make integration
 ```

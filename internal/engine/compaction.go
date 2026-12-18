@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"log/slog"
 	"net/http"
 	"slices"
 	"sort"
@@ -30,6 +31,20 @@ type SummaryInput struct {
 	RecordUsage     func(ctx context.Context, usage *schema.TokenUsage, tokens int64, validatedSummary string) error
 }
 
+type SamePrefixSummaryInput struct {
+	Spec            durable.Spec
+	PrefixMessages  []*schema.Message
+	Tools           []*schema.ToolInfo
+	ToolChoice      string
+	SummaryPrompt   string
+	MaxOutputTokens int
+	RecordUsage     func(ctx context.Context, usage *schema.TokenUsage, tokens int64, validatedSummary string, validationErr error) error
+}
+
+type SamePrefixSummarizer interface {
+	SummarizeSamePrefix(context.Context, SamePrefixSummaryInput) (string, error)
+}
+
 var ErrModelUsageUnavailable = errors.New("model token usage unavailable")
 
 type Summarizer interface {
@@ -39,6 +54,7 @@ type Summarizer interface {
 func (s *execution) compactContext(
 	ctx context.Context, snapshot *contextbuilder.Snapshot, projection durable.ContextProjection,
 	counter contextbuilder.Counter, reactiveAttempt int, targetTokens, targetBytes int64, hardLimit bool,
+	toolsDigest string, byteTrigger int64,
 ) (durable.ContextProjection, error) {
 	rows := projection.Messages
 	if len(rows) == 0 {
@@ -119,6 +135,41 @@ func (s *execution) compactContext(
 	if len(head) == 0 && (summary == "" || projection.Summary != "") {
 		return projection, nil
 	}
+	if request := s.samePrefixRequest(
+		snapshot,
+		projection,
+		cut,
+		reactiveAttempt,
+		toolsDigest,
+		byteTrigger,
+		counter,
+	); request != nil {
+		pending := &PendingCompaction{
+			SourceFirstKeptSeq: projection.FirstKeptSeq,
+			TargetFirstKeptSeq: firstKept,
+			Strategy:           "same_prefix",
+			InteractionPins:    pins,
+			SkillPin:           latestSkillPin,
+			ArtifactFiles:      compactedFiles(rows[:cut]),
+		}
+		_, _, err := s.dispatchSummary(ctx, summaryDispatch{prefix: request, pending: pending}, 1)
+		if err == nil {
+			if err := s.reconcilePendingCompaction(ctx); err != nil {
+				return projection, err
+			}
+			return durable.ContextProjection{
+				Summary:      s.run.CompactedSummary,
+				FirstKeptSeq: s.run.FirstKeptSeq,
+				Messages:     rows[cut:],
+			}, nil
+		}
+		var soft *summaryFailure
+		if !errors.As(err, &soft) || s.state.InflightModel != nil || ctx.Err() != nil {
+			return projection, err
+		}
+		// Only the final outcome of the whole plan counts toward the breaker.
+		slog.WarnContext(ctx, "CompactionFallback", "strategy", "same_prefix", "reason", soft.Error())
+	}
 	// Keep the unqualified messages available for existing progress digests.
 	messagePrefix := s.run.ID + ":"
 	summaryHead := slices.Clone(head)
@@ -136,8 +187,7 @@ func (s *execution) compactContext(
 		if ctx.Err() != nil {
 			return projection, ctx.Err()
 		}
-		if s.state.InflightModel != nil || errors.Is(err, durable.ErrUsageBudgetExceeded) ||
-			errors.Is(err, ErrModelPricingUnavailable) || errors.Is(err, durable.ErrLeaseLost) {
+		if s.state.InflightModel != nil || hardSummaryError(err) {
 			return projection, err
 		}
 		var soft *summaryFailure
@@ -153,22 +203,7 @@ func (s *execution) compactContext(
 	s.state.SummaryConsecutiveFailures = 0
 	// Save pins before advancing the boundary. A worker lost between these
 	// writes will render the original rows and ignore pins at or after the cut.
-	for _, pin := range pins {
-		alreadySaved := false
-		for _, saved := range s.state.CompactedInteractionPins {
-			if saved.Seq == pin.Seq {
-				alreadySaved = true
-				break
-			}
-		}
-		if !alreadySaved {
-			s.state.CompactedInteractionPins = append(s.state.CompactedInteractionPins, pin)
-		}
-	}
-	if latestSkillPin != nil &&
-		(s.state.CompactedSkillPin == nil || latestSkillPin.Seq > s.state.CompactedSkillPin.Seq) {
-		s.state.CompactedSkillPin = latestSkillPin
-	}
+	s.state.mergeCompactionPins(pins, latestSkillPin)
 	if isV5 {
 		s.state.stageCompactedArtifacts(projection.FirstKeptSeq, firstKept, rows[:cut])
 	}
@@ -184,6 +219,73 @@ func (s *execution) compactContext(
 	s.state.SummaryProgress = nil
 	s.run.CompactedSummary, s.run.FirstKeptSeq = summary, firstKept
 	return durable.ContextProjection{Summary: summary, FirstKeptSeq: firstKept, Messages: rows[cut:]}, nil
+}
+
+func (state *State) mergeCompactionPins(pins []compactedPin, latestSkillPin *compactedSkillPin) {
+	for _, pin := range pins {
+		alreadySaved := false
+		for _, saved := range state.CompactedInteractionPins {
+			if saved.Seq == pin.Seq {
+				alreadySaved = true
+				break
+			}
+		}
+		if !alreadySaved {
+			state.CompactedInteractionPins = append(state.CompactedInteractionPins, pin)
+		}
+	}
+	if latestSkillPin != nil &&
+		(state.CompactedSkillPin == nil || latestSkillPin.Seq > state.CompactedSkillPin.Seq) {
+		state.CompactedSkillPin = latestSkillPin
+	}
+}
+
+func (s *execution) reconcilePendingCompaction(ctx context.Context) error {
+	pending := s.state.PendingCompaction
+	if pending == nil {
+		return nil
+	}
+	persistCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+	defer cancel()
+	if s.run.FirstKeptSeq < pending.TargetFirstKeptSeq {
+		s.state.mergeCompactionPins(pending.InteractionPins, pending.SkillPin)
+		s.state.stageCompactedArtifactsWithFiles(
+			pending.SourceFirstKeptSeq,
+			pending.TargetFirstKeptSeq,
+			pending.ArtifactFiles,
+		)
+		s.state.SummaryConsecutiveFailures = 0
+		if err := s.store.SaveState(persistCtx, s.run.Lease(), s.encode()); err != nil {
+			return err
+		}
+		if err := s.store.CompactRun(
+			persistCtx,
+			s.run.Lease(),
+			pending.Summary,
+			pending.TargetFirstKeptSeq,
+		); err != nil {
+			if errors.Is(err, durable.ErrConflict) || errors.Is(err, durable.ErrInvalid) {
+				previous := s.state
+				s.state.PendingCompaction = nil
+				s.state.SummaryProgress = nil
+				s.state.SamePrefixDisabledForRun = true
+				if saveErr := s.store.SaveState(persistCtx, s.run.Lease(), s.encode()); saveErr != nil {
+					s.state = previous
+					return saveErr
+				}
+				return s.store.RecordCompactionFailure(persistCtx, s.run.Lease(), s.redactor.RedactError(err))
+			}
+			return err
+		}
+		s.run.CompactedSummary, s.run.FirstKeptSeq = pending.Summary, pending.TargetFirstKeptSeq
+	}
+	previous := s.state
+	s.state.PendingCompaction, s.state.SummaryProgress = nil, nil
+	if err := s.store.SaveState(persistCtx, s.run.Lease(), s.encode()); err != nil {
+		s.state = previous
+		return err
+	}
+	return nil
 }
 
 func qualifySummaryStepID(prefix, id string) string {
@@ -320,6 +422,11 @@ func (m summaryMeasure) divide(n int64) summaryMeasure {
 	return m
 }
 
+func hardSummaryError(err error) bool {
+	return errors.Is(err, durable.ErrUsageBudgetExceeded) || errors.Is(err, ErrModelPricingUnavailable) ||
+		errors.Is(err, durable.ErrLeaseLost)
+}
+
 type summaryFailure struct{ error }
 
 func (e *summaryFailure) Unwrap() error { return e.error }
@@ -332,10 +439,7 @@ func (s *execution) summarizeChunks(
 	if limit.tokens == 0 && limit.bytes == 0 {
 		limit.bytes = 128 * 1024
 	}
-	maxOutput := 2048
-	if budget.OutputReserve > 0 {
-		maxOutput = int(min(int64(maxOutput), budget.OutputReserve))
-	}
+	maxOutput := summaryOutputLimit(budget)
 	request := SummaryInput{Spec: s.run.Spec, PreviousSummary: previous, MaxOutputTokens: maxOutput}
 	request.Spec.Query = capRunes(request.Spec.Query, 8000)
 	// Leave one fifth of the window for the summary instructions and
@@ -410,7 +514,11 @@ func (s *execution) summarizeChunks(
 		if len(rest) > 0 {
 			nextProgress.RemainingFragment = rest[0].fragment
 		}
-		next, rejected, err := s.summarizeChunk(ctx, request, attempt, nextProgress)
+		next, rejected, err := s.dispatchSummary(
+			ctx,
+			summaryDispatch{chunk: request, progress: nextProgress},
+			attempt,
+		)
 		if len(messages) > 0 && rejected && attempt < 3 {
 			attempt++
 			chunkLimit = chunkLimit.divide(2)
@@ -591,11 +699,15 @@ func splitSummaryMessage(
 	return part, data[end:], nil
 }
 
-func (s *execution) summarizeChunk(
-	ctx context.Context,
-	request SummaryInput,
-	overflowAttempt int,
-	nextProgress SummaryProgress,
+type summaryDispatch struct {
+	chunk    SummaryInput
+	progress SummaryProgress
+	prefix   *SamePrefixSummaryInput
+	pending  *PendingCompaction
+}
+
+func (s *execution) dispatchSummary(
+	ctx context.Context, request summaryDispatch, overflowAttempt int,
 ) (_ string, _ bool, resultErr error) {
 	if err := s.checkPricing(ctx); err != nil {
 		return "", false, err
@@ -611,9 +723,13 @@ func (s *execution) summarizeChunk(
 		s.state.InflightModel = nil
 		return "", false, err
 	}
+	strategy := "chunked"
+	if request.prefix != nil {
+		strategy = request.pending.Strategy
+	}
 	ctx, span := otel.Tracer(tracerName).Start(ctx, "worker.summary.call",
 		trace.WithSpanKind(trace.SpanKindClient),
-		trace.WithAttributes(attribute.Int64("summary.call", s.state.SummaryCalls)),
+		trace.WithAttributes(attribute.Int64("summary.call", s.state.SummaryCalls), attribute.String("summary.strategy", strategy)),
 	)
 	var retryCount int
 	defer func() {
@@ -622,7 +738,7 @@ func (s *execution) summarizeChunk(
 		span.End()
 	}()
 	var usageErr error
-	request.RecordUsage = func(usageCtx context.Context, usage *schema.TokenUsage, tokens int64, validatedSummary string) error {
+	recordUsage := func(usageCtx context.Context, usage *schema.TokenUsage, tokens int64, validatedSummary string, validationErr error) error {
 		if usage == nil || s.state.InflightModel == nil {
 			usageErr = ErrModelUsageUnavailable
 			return usageErr
@@ -635,8 +751,16 @@ func (s *execution) summarizeChunk(
 		call := s.state.SummaryCalls
 		s.state.SummaryCalls++
 		s.state.InflightModel = nil
-		if validatedSummary != "" {
-			progress := nextProgress
+		if request.prefix != nil {
+			if validationErr != nil || strings.TrimSpace(validatedSummary) == "" {
+				s.state.SamePrefixDisabledForRun = true
+			} else if costErr == nil {
+				pendingCopy := *request.pending
+				pendingCopy.Summary = s.redactor.RedactString(validatedSummary)
+				s.state.PendingCompaction = &pendingCopy
+			}
+		} else if validatedSummary != "" {
+			progress := request.progress
 			progress.Summary = s.redactor.RedactString(validatedSummary)
 			s.state.SummaryProgress = &progress
 		}
@@ -667,10 +791,18 @@ func (s *execution) summarizeChunk(
 		var callCtx context.Context
 		callCtx, observed = observeModelAttempt(summaryCtx)
 		callCtx = WithSecretRedactor(callCtx, s.redactor)
-		summary, err = s.summarizer.Summarize(callCtx, request)
+		if request.prefix != nil {
+			request.prefix.RecordUsage = recordUsage
+			summary, err = s.summarizer.(SamePrefixSummarizer).SummarizeSamePrefix(callCtx, *request.prefix)
+		} else {
+			request.chunk.RecordUsage = func(ctx context.Context, usage *schema.TokenUsage, tokens int64, summary string) error {
+				return recordUsage(ctx, usage, tokens, summary, nil)
+			}
+			summary, err = s.summarizer.Summarize(callCtx, request.chunk)
+		}
 		callCtxErr := summaryCtx.Err()
 		cancel()
-		if usageErr != nil || s.state.InflightModel == nil {
+		if usageErr != nil || s.state.InflightModel == nil || hardSummaryError(err) {
 			break
 		}
 		reason := s.modelRetry.classify(
@@ -698,9 +830,15 @@ func (s *execution) summarizeChunk(
 	if usageErr != nil {
 		return "", false, usageErr
 	}
+	if hardSummaryError(err) {
+		return "", false, err
+	}
 	if s.state.InflightModel != nil {
 		if ctx.Err() != nil {
 			return "", false, ctx.Err()
+		}
+		if request.prefix != nil {
+			return s.handlePrefixRejection(ctx, observed, summary, err)
 		}
 		if !observed.allowsHTTPRejection(http.StatusBadRequest) || !isContextOverflowError(err) {
 			return "", false, errors.Join(ErrModelUsageUnavailable, err)
@@ -719,9 +857,14 @@ func (s *execution) summarizeChunk(
 		}
 		return "", true, &summaryFailure{error: err}
 	}
-	if errors.Is(err, durable.ErrUsageBudgetExceeded) || errors.Is(err, ErrModelPricingUnavailable) ||
-		errors.Is(err, durable.ErrLeaseLost) {
-		return "", false, err
+	if request.prefix != nil {
+		if s.state.PendingCompaction == nil {
+			if err != nil {
+				return "", false, &summaryFailure{error: err}
+			}
+			return "", false, &summaryFailure{error: errors.New("invalid same-prefix summary")}
+		}
+		return s.state.PendingCompaction.Summary, false, nil
 	}
 	if err == nil && strings.TrimSpace(summary) == "" {
 		err = errors.New("summarizer returned an empty summary")

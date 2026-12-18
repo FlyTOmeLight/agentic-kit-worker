@@ -103,6 +103,8 @@ func (c PricingConfig) Validate() error {
 type CompactionConfig struct {
 	MaxInputBytes         int
 	ProactiveThresholdPct int
+	SamePrefixEnabled     bool
+	SamePrefixToolChoice  string
 }
 
 type ModelRetryConfig struct {
@@ -244,6 +246,9 @@ func (cfg Config) Validate() error {
 	}
 	if pct := cfg.Compaction.ProactiveThresholdPct; pct != 0 && (pct < 50 || pct > 95) {
 		return errors.New("Compaction.ProactiveThresholdPct must be 0 or between 50 and 95")
+	}
+	if choice := cfg.Compaction.SamePrefixToolChoice; choice != "" && choice != "none" {
+		return errors.New(`Compaction.SamePrefixToolChoice must be "" or "none"`)
 	}
 	if cfg.Compaction.MaxInputBytes < 0 {
 		return errors.New("Compaction.MaxInputBytes must not be negative")

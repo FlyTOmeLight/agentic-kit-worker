@@ -149,6 +149,10 @@ func (t retryAfterTransport) RoundTrip(req *http.Request) (*http.Response, error
 	resp, err := (traceTransport{base: t.base}).RoundTrip(req)
 	if resp != nil {
 		engine.ObserveHTTPStatus(req.Context(), resp.StatusCode)
+		if first && err == nil && resp.StatusCode == http.StatusBadRequest && req.Context().Value(prefixRequestKey{}) == true {
+			body, unsafe := inspect429Body(resp)
+			engine.ObserveHTTP400Body(req.Context(), body, resp.Header.Get("Content-Type"), unsafe)
+		}
 		if first && err == nil && resp.StatusCode == http.StatusTooManyRequests {
 			engine.ObserveRetryAfter(req.Context(), parseRetryAfter(resp.Header, time.Now()))
 			body, unsafe := inspect429Body(resp)
@@ -273,6 +277,7 @@ func sanitizeSSEErrorLine(line []byte, redactor *engine.SecretRedactor) []byte {
 const maxInspected429Body = 64 * 1024
 
 // inspect429Body preserves the bytes, read error and Close seen by the SDK.
+// Both 429 retries and same-prefix 400 fallback require a complete bounded body.
 func inspect429Body(resp *http.Response) ([]byte, bool) {
 	original := resp.Body
 	if original == nil {

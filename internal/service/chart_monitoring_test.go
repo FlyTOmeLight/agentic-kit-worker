@@ -18,6 +18,14 @@ func TestWorkerChartMonitoringTemplates(t *testing.T) {
 	if err != nil {
 		t.Fatalf("default helm template failed: %v\n%s", err, defaultOut)
 	}
+	for _, required := range []string{
+		`SamePrefixEnabled = "${env:COMPACTION_SAME_PREFIX_ENABLED:false}"`,
+		`SamePrefixToolChoice = "${env:COMPACTION_SAME_PREFIX_TOOL_CHOICE:}"`,
+	} {
+		if !strings.Contains(defaultOut, required) {
+			t.Fatalf("default chart missing %q", required)
+		}
+	}
 	for _, forbidden := range []string{
 		"kind: ServiceMonitor",
 		"demo-worker-metrics",
