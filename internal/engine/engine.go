@@ -14,7 +14,6 @@ import (
 	"time"
 
 	"github.com/FlyTOmeLight/agentic-kit-api/pkg/agent"
-	"github.com/FlyTOmeLight/agentic-kit-api/pkg/contextbuilder"
 	"github.com/FlyTOmeLight/agentic-kit-api/pkg/durable"
 	"github.com/cloudwego/eino/adk"
 	"github.com/cloudwego/eino/components/model"
@@ -353,10 +352,7 @@ func (e *Engine) executeEpoch(
 		tools = append(tools, binding.Tool)
 		dynamicTools = true
 	}
-	snapshot = s.modelSnapshot()
-	hasTools := len(run.Spec.Tools) > 0 || dynamicTools
-	mountHistory := hasSessionHistory(snapshot) ||
-		(snapshot.Policy.Version == contextbuilder.PolicyVersionV5 && hasTools)
+	mountHistory := len(run.Spec.Tools) > 0 || dynamicTools || hasSessionHistory(s.modelSnapshot())
 	if !mountHistory && s.store != nil {
 		page, err := s.store.ListSessionHistory(ctx, run.Lease(), 0, 1)
 		if err != nil {
@@ -373,7 +369,7 @@ func (e *Engine) executeEpoch(
 		}
 		mountHistory = len(page.Items) > 0
 	}
-	if _, exists := bindings[readStepResultTool]; !exists && (hasTools || mountHistory) {
+	if _, exists := bindings[readStepResultTool]; !exists && mountHistory {
 		binding, err := readStepResultBinding(s)
 		if err != nil {
 			return fail(err)

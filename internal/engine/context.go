@@ -103,7 +103,7 @@ func (s *execution) modelSnapshot() *contextbuilder.Snapshot {
 			SystemInstruction: spec.SystemPrompt,
 			FileIndex:         appendAttachmentFiles(nil, spec.Attachments),
 		},
-		Policy: contextbuilder.Policy{Version: contextbuilder.PolicyVersionV4}, Budget: budget,
+		Policy: contextbuilder.Policy{Version: contextbuilder.PolicyVersionV5}, Budget: budget,
 	}
 	fillLegacyHistory(snapshot, spec.History)
 	return snapshot
@@ -274,7 +274,6 @@ func projectTurn(
 	projection durable.ContextProjection,
 	attachments []contextbuilder.Attachment,
 	maxSkillExempt int64,
-	isV5 bool,
 ) (projectedTurn, error) {
 	out := projectedTurn{
 		originals: make(map[string]*schema.Message),
@@ -341,7 +340,7 @@ func projectTurn(
 	if latestSkillIdx >= 0 && int64(len(out.messages[latestSkillIdx].Content)) <= maxSkillExempt {
 		out.messages[latestSkillIdx].Exempt = true
 	}
-	if len(out.messages) == 0 && !(isV5 && projection.FirstKeptSeq > 0 && projection.Summary != "") {
+	if len(out.messages) == 0 && (projection.FirstKeptSeq <= 0 || projection.Summary == "") {
 		message := contextbuilder.Message{Role: contextbuilder.RoleUser, Content: query}
 		if projection.FirstKeptSeq > 0 {
 			message.Content = capRunes(query, 8000)
@@ -419,7 +418,6 @@ func (s *execution) prepareModelInputWithProjection(
 	reactiveAttempt int, targetTokens, targetBytes int64,
 ) ([]*schema.Message, []contextbuilder.Message, *durable.ContextInfo, int64, error) {
 	snapshot := s.modelSnapshot()
-	isV5 := snapshot.Policy.Version == contextbuilder.PolicyVersionV5
 	budget := snapshot.Budget
 	if budget.CounterVersion == "" {
 		budget.CounterVersion = contextbuilder.CJKWeightedCounterVersion
@@ -438,7 +436,7 @@ func (s *execution) prepareModelInputWithProjection(
 	in := contextbuilder.BuildInput{
 		FrozenMaterials:           snapshot.Materials,
 		Policy:                    snapshot.Policy,
-		AllowLadder:               !isV5 || reactiveAttempt > 0,
+		AllowLadder:               reactiveAttempt > 0,
 		Budget:                    budget,
 		Counter:                   counter,
 		DirectArtifactAttachments: s.allowDirectArtifacts(),
@@ -470,29 +468,17 @@ func (s *execution) prepareModelInputWithProjection(
 	maxSkillExempt := skillExemptLimit(budget)
 	skillHint := ""
 	prepareTurn := func() (projectedTurn, error) {
-		turn, err := projectTurn(original, query, projection, attachments, maxSkillExempt, isV5)
+		turn, err := projectTurn(original, query, projection, attachments, maxSkillExempt)
 		if err != nil {
 			return turn, err
 		}
 		in.CurrentTurn = turn.messages
-		if isV5 {
-			in.FileIndex = s.state.activeCompactedArtifacts(projection.FirstKeptSeq)
-			in.LiveArtifactFiles = turn.liveArtifactFiles(projection)
-		} else {
-			in.FileIndex = s.state.ArtifactFiles
-		}
-		// When the original query is gone keep its attachments as index
-		// entries only. In v5 they retain priority over workspace files.
+		in.FileIndex = s.state.activeCompactedArtifacts(projection.FirstKeptSeq)
+		in.LiveArtifactFiles = turn.liveArtifactFiles(projection)
+		// Once the query is compacted, index its attachments ahead of workspace files.
 		if s.snapshot != nil && len(attachments) > 0 &&
 			(len(turn.messages) == 0 || len(turn.messages[0].Attachments) == 0) {
-			if isV5 {
-				in.FileIndex = append(
-					appendAttachmentFiles(nil, s.run.Spec.Attachments),
-					in.FileIndex...)
-			} else {
-				files := append([]contextbuilder.FileIndexEntry(nil), in.FileIndex...)
-				in.FileIndex = appendAttachmentFiles(files, s.run.Spec.Attachments)
-			}
+			in.FileIndex = append(appendAttachmentFiles(nil, s.run.Spec.Attachments), in.FileIndex...)
 		}
 		in.CompactedSummary = projection.Summary
 		in.PinnedBlocks = nil
@@ -555,14 +541,12 @@ func (s *execution) prepareModelInputWithProjection(
 	}
 	pct := int64(s.compactionProactiveThresholdPct)
 	if pct == 0 {
-		pct = 90
-		if isV5 {
-			pct = 80
-		}
+		pct = 80
 	}
 	triggered := (tokenLimit > 0 && max(estimated, anchored) >= max(1, tokenLimit*pct/100)) ||
 		(byteTrigger > 0 && measured.Usage.InputBytes >= max(1, byteTrigger*pct/100))
-	if reactiveAttempt == 0 && triggered {
+	proactive := reactiveAttempt == 0
+	if proactive && triggered {
 		if tokenLimit > 0 {
 			targetTokens = max(1, tokenLimit/2)
 		}
@@ -574,14 +558,9 @@ func (s *execution) prepareModelInputWithProjection(
 	canSummarize := func() bool {
 		return s.summarizer != nil && s.store != nil && s.state.SummaryConsecutiveFailures < summaryFailureLimit
 	}
-	// In v5 proactive turns, the soft target only decides whether to run one
-	// compaction plan; the dispatched request is built against the hard limit
-	// so Memory, History and [Turn context] files are never dropped or churned
-	// while headroom remains under the hard budget.
-	v5Proactive := isV5 && reactiveAttempt == 0
-	if v5Proactive && canSummarize() {
-		in.TargetInputTokens, in.TargetInputBytes = 0, 0
-	} else {
+	// A proactive target triggers one compaction plan. Build against the hard
+	// limit to preserve memory, history and files while there is still room.
+	if !proactive || !canSummarize() {
 		in.TargetInputTokens, in.TargetInputBytes = targetTokens, targetBytes
 	}
 	result := measured
@@ -593,10 +572,10 @@ func (s *execution) prepareModelInputWithProjection(
 		(budget.ContextWindow > 0 && budget.OutputReserve >= budget.ContextWindow) {
 		result, err = buildWithSkillFallback(in, skillHint)
 	}
-	v5SoftExceeded := v5Proactive && (targetTokens > 0 || targetBytes > 0) &&
+	softExceeded := proactive &&
 		((targetTokens > 0 && max(estimated, anchored) > targetTokens) ||
 			(targetBytes > 0 && measured.Usage.InputBytes > targetBytes))
-	shouldCompact := needsCompression(result, err) || v5SoftExceeded
+	shouldCompact := needsCompression(result, err) || softExceeded
 	if shouldCompact && canSummarize() && reactiveAttempt <= 3 {
 		previous := projection
 		var compactErr error
@@ -606,15 +585,13 @@ func (s *execution) prepareModelInputWithProjection(
 			projection,
 			counter,
 			reactiveAttempt,
-			targetTokens,
-			targetBytes,
 			errors.Is(err, contextbuilder.ErrBudgetExceeded),
 			toolsDigest, byteTrigger,
 		)
 		if compactErr != nil {
 			return nil, nil, nil, 0, compactErr
 		}
-		if !isV5 || projection.FirstKeptSeq != previous.FirstKeptSeq || projection.Summary != previous.Summary {
+		if projection.FirstKeptSeq != previous.FirstKeptSeq || projection.Summary != previous.Summary {
 			turn, err = prepareTurn()
 			if err != nil {
 				return nil, nil, nil, 0, err
@@ -626,10 +603,10 @@ func (s *execution) prepareModelInputWithProjection(
 		// (e.g., takeover after CompactRun committed before the next SaveState).
 		s.state.SummaryProgress = nil
 	}
-	// A proactive v5 target is soft. After one plan, even a single batch
-	// with no compactable head can be dispatched intact under the hard limit.
-	fallback := !isV5 || reactiveAttempt > 0 || errors.Is(err, contextbuilder.ErrBudgetExceeded) || !canSummarize()
-	if fallback && v5Proactive && (targetTokens > 0 || targetBytes > 0) &&
+	// A single batch with no compactable head can still be dispatched intact
+	// under the hard limit after one proactive plan.
+	fallback := reactiveAttempt > 0 || errors.Is(err, contextbuilder.ErrBudgetExceeded) || !canSummarize()
+	if fallback && proactive && (targetTokens > 0 || targetBytes > 0) &&
 		(in.TargetInputTokens != targetTokens || in.TargetInputBytes != targetBytes) {
 		in.TargetInputTokens, in.TargetInputBytes = targetTokens, targetBytes
 		result, err = buildWithSkillFallback(in, skillHint)

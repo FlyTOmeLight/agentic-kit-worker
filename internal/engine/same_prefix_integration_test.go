@@ -47,7 +47,6 @@ type prefixFixture struct {
 func newPrefixFixture(t *testing.T, scenario string) *prefixFixture {
 	t.Helper()
 	store, _ := testDB(t)
-	store.WithContextPolicyVersion(contextbuilder.PolicyVersionV5)
 	registry, metrics := workerRegistry(t)
 	f := &prefixFixture{registry: registry}
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -339,14 +338,14 @@ func (s redactedPrefixSummarizer) SummarizeSamePrefix(
 }
 
 func TestSamePrefixIneligibleUsesChunks(t *testing.T) {
-	for _, scenario := range []string{"off", "memory", "media", "bytes", "tokens", "v4"} {
+	for _, scenario := range []string{"off", "memory", "media", "bytes", "tokens"} {
 		t.Run(scenario, func(t *testing.T) {
 			f := newPrefixFixture(t, scenario)
 			switch scenario {
 			case "off":
 				f.worker.CompactionSamePrefixEnabled = false
 			case "memory":
-				configureV5Snapshot(t, f.claim, func(s *contextbuilder.Snapshot) {
+				configureContextSnapshot(t, f.claim, func(s *contextbuilder.Snapshot) {
 					s.MemoryMode = contextbuilder.MemoryRecall
 					s.Materials.Memory = []contextbuilder.ContextBlock{
 						{
@@ -363,18 +362,11 @@ func TestSamePrefixIneligibleUsesChunks(t *testing.T) {
 			case "bytes":
 				f.worker.CompactionMaxBytes = 4500
 			case "tokens":
-				configureV5Snapshot(t, f.claim, func(s *contextbuilder.Snapshot) {
+				configureContextSnapshot(t, f.claim, func(s *contextbuilder.Snapshot) {
 					s.Budget.ContextWindow = 3500
 					s.Budget.OutputReserve = 1800
 					s.Budget.MaxInputBytes = 0
 				})
-			case "v4":
-				configureV5Snapshot(
-					t,
-					f.claim,
-					func(s *contextbuilder.Snapshot) { s.Policy.Version = contextbuilder.PolicyVersionV4 },
-				)
-				f.claim.ContextSnapshot.PolicyVersion = contextbuilder.PolicyVersionV4
 			}
 			executeSubAgentRun(t, f.worker, f.claim)
 			done, state, _ := f.result(t)

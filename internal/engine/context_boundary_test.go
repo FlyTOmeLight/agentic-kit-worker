@@ -17,7 +17,7 @@ func TestModelBoundaryCountsActualToolDefinitionsBeforeCallingModel(t *testing.T
 	state := &execution{
 		run: &durable.Run{Spec: durable.Spec{Query: "question", MaxTurns: 2, PricingFrozen: true}},
 		snapshot: &contextbuilder.Snapshot{
-			Policy: contextbuilder.Policy{Version: contextbuilder.PolicyVersionV4},
+			Policy: contextbuilder.Policy{Version: contextbuilder.PolicyVersionV5},
 			Budget: contextbuilder.Budget{MaxInputBytes: 200},
 		},
 	}
@@ -46,7 +46,7 @@ func TestBuildContextUsesExplicitEmptyTools(t *testing.T) {
 					{Name: "unused", Description: strings.Repeat("unused ", 100)},
 				},
 			},
-			Policy: contextbuilder.Policy{Version: contextbuilder.PolicyVersionV4},
+			Policy: contextbuilder.Policy{Version: contextbuilder.PolicyVersionV5},
 			Budget: contextbuilder.Budget{MaxInputBytes: 100},
 		},
 	}
@@ -71,7 +71,7 @@ func TestBuildContextProjectsOlderCurrentToolResults(t *testing.T) {
 		run: &durable.Run{Spec: durable.Spec{Query: "question"}},
 		snapshot: &contextbuilder.Snapshot{
 			Policy: contextbuilder.Policy{
-				Version:               contextbuilder.PolicyVersionV4,
+				Version:               contextbuilder.PolicyVersionV5,
 				KeepRecentToolResults: 2,
 			},
 			Budget: contextbuilder.Budget{CounterVersion: contextbuilder.CJKWeightedCounterVersion},
@@ -139,7 +139,7 @@ func TestUsageAnchorTriggersProactiveCompression(t *testing.T) {
 	state := &execution{
 		run: &durable.Run{Spec: durable.Spec{Query: "question"}},
 		snapshot: &contextbuilder.Snapshot{
-			Policy: contextbuilder.Policy{Version: contextbuilder.PolicyVersionV4},
+			Policy: contextbuilder.Policy{Version: contextbuilder.PolicyVersionV5},
 			Budget: contextbuilder.Budget{
 				MaxInputTokens: 1000,
 				CounterVersion: contextbuilder.CJKWeightedCounterVersion,
@@ -197,7 +197,7 @@ func TestLadderPreservesEinoMetadataAndTruncatesOutboundArguments(t *testing.T) 
 
 func TestFillLegacyHistorySplitsTurnsAfterToolBatch(t *testing.T) {
 	splitSnapshot := &contextbuilder.Snapshot{
-		Policy: contextbuilder.Policy{Version: contextbuilder.PolicyVersionV4},
+		Policy: contextbuilder.Policy{Version: contextbuilder.PolicyVersionV5},
 		Budget: contextbuilder.Budget{CounterVersion: contextbuilder.CJKWeightedCounterVersion},
 	}
 	fillLegacyHistory(splitSnapshot, []durable.Message{

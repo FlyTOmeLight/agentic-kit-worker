@@ -11,23 +11,50 @@ import (
 	"github.com/cloudwego/eino/schema"
 )
 
-func TestCompactionThresholdBySnapshot(t *testing.T) {
-	if got := (&execution{run: &durable.Run{}}).modelSnapshot().Policy.Version; got != contextbuilder.PolicyVersionV4 {
-		t.Fatalf("legacy snapshot uses %s", got)
+func TestDecodeSnapshotRejectsUnsupportedPolicy(t *testing.T) {
+	snapshot := contextbuilder.Snapshot{
+		MemoryMode: contextbuilder.MemoryOff,
+		Policy:     contextbuilder.Policy{Version: "context-v4"},
 	}
+	// EncodeSnapshot rejects unsupported policies, so reproduce the stored envelope directly.
+	payload, err := json.Marshal(snapshot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	run := &durable.Run{ContextSnapshot: durable.ContextSnapshot{
+		Format:        contextbuilder.SnapshotFormatV1,
+		PolicyVersion: snapshot.Policy.Version,
+		Digest:        durable.Hash(payload),
+		Payload:       payload,
+	}}
+	if _, err := decodeSnapshot(run); !errors.Is(err, contextbuilder.ErrUnsupportedPolicy) {
+		t.Fatalf("decodeSnapshot error = %v, want unsupported policy", err)
+	}
+}
+
+func TestModelSnapshotDefaultPolicy(t *testing.T) {
+	if got := (&execution{run: &durable.Run{}}).modelSnapshot().Policy.Version; got != contextbuilder.PolicyVersionV5 {
+		t.Fatalf("fallback snapshot uses %s", got)
+	}
+}
+
+func TestCompactionThreshold(t *testing.T) {
 	for _, tc := range []struct {
-		version string
 		pct     int
+		usedPct int64
 		trigger bool
 	}{
-		{version: contextbuilder.PolicyVersionV4, pct: 0, trigger: false},
-		{version: contextbuilder.PolicyVersionV5, pct: 0, trigger: true},
-		{version: contextbuilder.PolicyVersionV4, pct: 80, trigger: true},
-		{version: contextbuilder.PolicyVersionV5, pct: 95, trigger: false},
+		{pct: 0, usedPct: 79, trigger: false},
+		{pct: 0, usedPct: 80, trigger: true},
+		{pct: 75, usedPct: 79, trigger: true},
+		{pct: 95, usedPct: 85, trigger: false},
 	} {
 		s := &execution{
-			run: &durable.Run{Spec: durable.Spec{Query: "query"}}, compactionProactiveThresholdPct: tc.pct,
-			snapshot: &contextbuilder.Snapshot{Policy: contextbuilder.Policy{Version: tc.version}},
+			run:                             &durable.Run{Spec: durable.Spec{Query: "query"}},
+			compactionProactiveThresholdPct: tc.pct,
+			snapshot: &contextbuilder.Snapshot{
+				Policy: contextbuilder.Policy{Version: contextbuilder.PolicyVersionV5},
+			},
 		}
 		input := []*schema.Message{schema.UserMessage("query")}
 		for _, id := range []string{"early", "late"} {
@@ -51,8 +78,8 @@ func TestCompactionThresholdBySnapshot(t *testing.T) {
 		}
 		// Without a summarizer, the fallback ladder makes the trigger observable.
 		for _, budget := range []contextbuilder.Budget{
-			{MaxInputBytes: full.InputBytes * 100 / 85},
-			{ContextWindow: full.InputTokens*100/85 + 100, OutputReserve: 100},
+			{MaxInputBytes: full.InputBytes * 100 / tc.usedPct},
+			{ContextWindow: full.InputTokens*100/tc.usedPct + 100, OutputReserve: 100},
 		} {
 			s.snapshot.Budget = budget
 			_, got, _, err := s.prepareModelInput(t.Context(), input, nil, 0, 0, 0)
@@ -63,7 +90,7 @@ func TestCompactionThresholdBySnapshot(t *testing.T) {
 	}
 }
 
-func TestV5FullCutRequiresPairedIDs(t *testing.T) {
+func TestFullCutRequiresPairedIDs(t *testing.T) {
 	batch := func(ids ...string) durable.SessionMessage {
 		m := durable.SessionMessage{Message: durable.Message{Role: "assistant"}}
 		for _, id := range ids {
@@ -81,7 +108,7 @@ func TestV5FullCutRequiresPairedIDs(t *testing.T) {
 		{batch(""), result("")},
 		{batch("a", "a"), result("a")},
 	} {
-		if _, err := compactionCutV5(rows, true); !errors.Is(err, durable.ErrConflict) {
+		if _, err := compactionCut(rows, true); !errors.Is(err, durable.ErrConflict) {
 			t.Fatalf("accepted unpaired rows %+v error=%v", rows, err)
 		}
 	}
@@ -90,21 +117,48 @@ func TestV5FullCutRequiresPairedIDs(t *testing.T) {
 		full bool
 		want int
 	}{{full: false, want: 0}, {full: true, want: 3}} {
-		if cut, err := compactionCutV5(rows, tc.full); err != nil || cut != tc.want {
+		if cut, err := compactionCut(rows, tc.full); err != nil || cut != tc.want {
 			t.Fatalf("full=%t cut=%d error=%v", tc.full, cut, err)
 		}
 	}
-	if cut, err := compactionCutV5(append(rows, batch("c"), result("c")), true); err != nil || cut != 3 {
+	if cut, err := compactionCut(append(rows, batch("c"), result("c")), true); err != nil || cut != 3 {
 		t.Fatalf("multi-batch cut=%d error=%v", cut, err)
 	}
 	// Partial cuts only validate rows[:cut] (matching durable.validateCompactionBoundary);
 	// an incomplete kept tail must not fail the cut with ErrConflict.
-	if cut, err := compactionCutV5(append(rows, batch("c", "d"), result("c")), false); err != nil || cut != 3 {
+	if cut, err := compactionCut(append(rows, batch("c", "d"), result("c")), false); err != nil || cut != 3 {
 		t.Fatalf("partial cut with incomplete tail=%d error=%v", cut, err)
 	}
 }
 
-func TestV5ArtifactGenerationsAndVisibleCalls(t *testing.T) {
+func TestCheckpointIgnoresLegacyTopLevelFileIndex(t *testing.T) {
+	const legacy = `{
+		"version":3, "checkpoint":"YWJj",
+		"artifactFiles":[{"uri":"/obsolete"}],
+		"pendingCompaction":{"artifactFiles":[{"uri":"/pending"}]},
+		"compactedArtifacts":[{"firstKeptSeq":3,"files":[{"uri":"/active"}]}]
+	}`
+	var s execution
+	if err := json.Unmarshal([]byte(legacy), &s.state); err != nil {
+		t.Fatal(err)
+	}
+	pending := s.state.PendingCompaction
+	active := s.state.activeCompactedArtifacts(3)
+	if s.state.Version != 3 || string(s.state.Checkpoint) != "abc" ||
+		pending == nil || len(pending.ArtifactFiles) != 1 || pending.ArtifactFiles[0].URI != "/pending" ||
+		len(active) != 1 || active[0].URI != "/active" {
+		t.Fatalf("recovered checkpoint = %s", s.encode())
+	}
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(s.encode(), &fields); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := fields["artifactFiles"]; ok {
+		t.Fatal("obsolete top-level file index survived the checkpoint rewrite")
+	}
+}
+
+func TestArtifactGenerationsAndVisibleCalls(t *testing.T) {
 	file := func(path, action string) durable.FileArtifact {
 		return durable.FileArtifact{Path: path, Action: action}
 	}

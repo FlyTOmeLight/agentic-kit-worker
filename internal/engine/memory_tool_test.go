@@ -53,8 +53,10 @@ func memoryProposerHTTP(t *testing.T, handler http.HandlerFunc) engine.HTTPMemor
 func TestMemoryProposalReplaysStartedStepWithServerStatus(t *testing.T) {
 	store, _ := testDB(t)
 	modelURL, modelCalls := subAgentModelServer(t, func(turn int, request subAgentModelRequest) subAgentModelReply {
-		if len(request.Tools) != 2 || !request.hasTool(durable.ProposeMemoryToolName) ||
-			!request.hasTool(durable.ReadStepResultToolName) {
+		if len(request.Tools) != 3 || !request.hasTool(durable.ProposeMemoryToolName) ||
+			!request.hasTool(
+				durable.ReadStepResultToolName,
+			) || !request.hasTool(durable.ListHistoryMessagesToolName) {
 			t.Errorf("memory-only run tools: %+v", request.Tools)
 		}
 		if turn == 1 {

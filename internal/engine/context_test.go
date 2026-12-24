@@ -68,7 +68,7 @@ func sampleSnapshot(t *testing.T, budget contextbuilder.Budget) durable.ContextS
 				},
 			},
 		},
-		Policy: contextbuilder.Policy{Version: contextbuilder.PolicyVersionV4},
+		Policy: contextbuilder.Policy{Version: contextbuilder.PolicyVersionV5},
 		Budget: budget,
 	})
 	if err != nil {
@@ -97,25 +97,20 @@ func TestEinoExecutesWithContextSnapshot(t *testing.T) {
 			return &fakeModel{
 				generate: func(_ context.Context, msgs []*schema.Message) (*schema.Message, error) {
 					modelCalls++
-					// First message must be the rendered system instruction including memory blocks
-					if len(msgs) == 0 || msgs[0].Role != schema.System {
-						t.Errorf("missing system message: %+v", msgs)
+					if len(msgs) != 7 || msgs[0].Role != schema.System ||
+						msgs[0].Content != "You are a helpful agent." {
+						t.Fatalf("unexpected system instruction or message count: %+v", msgs)
 					}
-					if !strings.Contains(msgs[0].Content, "You are a helpful agent.") ||
-						!strings.Contains(msgs[0].Content, "High priority reference info.") ||
-						!strings.Contains(msgs[0].Content, "Low priority reference info.") {
-						t.Errorf("system message missing rendered memory: %s", msgs[0].Content)
+					if msgs[1].Content != "turn 1 question" || len(msgs[2].ToolCalls) != 1 ||
+						msgs[2].ToolCalls[0].ID != "c1" || msgs[3].ToolCallID != "c1" ||
+						msgs[3].Content != "turn 1 result" || msgs[4].Content != "turn 1 answer" {
+						t.Errorf("incomplete previous turn: %+v", msgs[1:5])
 					}
-					// Must include complete previous turn history
-					hasHistory := false
-					for _, m := range msgs {
-						if m.Content == "turn 1 question" {
-							hasHistory = true
-							break
-						}
-					}
-					if !hasHistory {
-						t.Errorf("history turn was omitted unexpectedly: %+v", msgs)
+					if msgs[5].Role != schema.User ||
+						!strings.HasPrefix(msgs[5].Content, "[Turn context]") ||
+						!strings.Contains(msgs[5].Content, "High priority reference info.") ||
+						!strings.Contains(msgs[5].Content, "Low priority reference info.") {
+						t.Errorf("missing turn memory after history: %+v", msgs[5])
 					}
 					// Must end with the current turn query
 					if msgs[len(msgs)-1].Role != schema.User ||
@@ -157,13 +152,18 @@ func TestEinoTrimsContextUnderBudget(t *testing.T) {
 			return &fakeModel{
 				generate: func(_ context.Context, msgs []*schema.Message) (*schema.Message, error) {
 					modelCalls++
-					// High priority memory must be kept
-					if !strings.Contains(msgs[0].Content, "High priority reference info.") {
-						t.Errorf("high priority memory missing: %s", msgs[0].Content)
+					if len(msgs) < 2 ||
+						!strings.HasPrefix(msgs[len(msgs)-2].Content, "[Turn context]") ||
+						!strings.Contains(
+							msgs[len(msgs)-2].Content,
+							"High priority reference info.",
+						) {
+						t.Errorf("high priority memory missing: %+v", msgs)
 					}
-					// Low priority memory should have been trimmed to fit the budget.
-					if strings.Contains(msgs[0].Content, "Low priority reference info.") {
-						t.Errorf("low priority memory was not trimmed: %s", msgs[0].Content)
+					for _, msg := range msgs {
+						if strings.Contains(msg.Content, "Low priority reference info.") {
+							t.Errorf("low priority memory was not trimmed: %s", msg.Content)
+						}
 					}
 					return schema.AssistantMessage("trimmed successfully", nil), nil
 				},

@@ -37,7 +37,7 @@ func TestSamePrefixAdmission(t *testing.T) {
 		{Seq: 5, Message: durable.Message{Role: "assistant", ToolCalls: []durable.ToolCall{{ID: "c"}}}},
 		{Seq: 6, Message: durable.Message{Role: "tool", ToolCallID: "c"}},
 	}
-	for _, scenario := range []string{"success", "v4", "disabled", "disabled for run", "no extension", "reactive", "pending", "progress", "memory", "media", "missing", "cursor", "schema", "omitted", "collapsed", "preview", "stub", "drop", "skill", "missing seq", "missing result", "tail", "wrong call", "bytes", "no byte limit", "token limit", "max input tokens only", "output", "anchor", "stale anchor", "exact limit"} {
+	for _, scenario := range []string{"success", "disabled", "disabled for run", "no extension", "reactive", "pending", "progress", "memory", "media", "missing", "cursor", "schema", "omitted", "collapsed", "preview", "stub", "drop", "skill", "missing seq", "missing result", "tail", "wrong call", "bytes", "no byte limit", "token limit", "max input tokens only", "output", "anchor", "stale anchor", "exact limit"} {
 		t.Run(scenario, func(t *testing.T) {
 			s := &execution{
 				run:                         &durable.Run{ID: "run"},
@@ -109,8 +109,6 @@ func TestSamePrefixAdmission(t *testing.T) {
 			switch scenario {
 			case "success":
 				want = true
-			case "v4":
-				snapshot.Policy.Version = contextbuilder.PolicyVersionV4
 			case "disabled":
 				s.compactionSamePrefixEnabled = false
 			case "disabled for run":

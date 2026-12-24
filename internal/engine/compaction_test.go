@@ -511,12 +511,14 @@ func TestCompactionFailureRetriesWithoutMovingBoundary(t *testing.T) {
 				}
 				found := false
 				for _, message := range input {
-					if message.ToolCallID == "turn_1_tool_0" {
+					if message.ToolCallID == "turn_1_tool_0" && message.Content == "tool result" {
 						found = true
 					}
 				}
-				if found {
-					return nil, errors.New("round fallback kept the old model input")
+				if !found {
+					return nil, errors.New(
+						"soft summary failure dropped or rewrote an intact batch",
+					)
 				}
 			}
 			if models <= 3 {
@@ -677,10 +679,10 @@ func TestCompactionIncludesFrozenHistory(t *testing.T) {
 	})
 	build := func(context.Context, *durable.Store, durable.Spec) (model.ToolCallingChatModel, map[string]engine.Binding, error) {
 		return &fakeModel{generate: func(_ context.Context, input []*schema.Message) (*schema.Message, error) {
-			if len(input) != 3 || input[0].Role != schema.System ||
-				input[0].Content != "literal system prompt {keep}" ||
+			if len(input) != 2 || input[0].Role != schema.System ||
+				input[0].Content != "literal system prompt {keep}" || input[1].Role != schema.User ||
 				!strings.Contains(input[1].Content, "Previous conversation summary") ||
-				input[2].Content != "do work" {
+				!strings.Contains(input[1].Content, "[Pinned label=\"query\"]\ndo work\n[/Pinned]") {
 				return nil, fmt.Errorf("bad history projection: %+v", input)
 			}
 			return schema.AssistantMessage("done", nil), nil
@@ -1044,9 +1046,8 @@ func TestCompactionMakesFirstChunkWithLongSteersInSmallWindow(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			// Account for both history tools in the main call while keeping the
-			// summarizer's input window too small for unbounded steering.
-			snapshot.Budget.MaxInputBytes = 8288
+			// Leave room for the query pin and both history tools in the main call.
+			snapshot.Budget.MaxInputBytes = 8500
 			env, err := contextbuilder.EncodeSnapshot(snapshot)
 			if err != nil {
 				t.Fatal(err)
@@ -1058,12 +1059,13 @@ func TestCompactionMakesFirstChunkWithLongSteersInSmallWindow(t *testing.T) {
 				Payload:       env.Payload,
 			}
 			const lastSteer = "most recent correction: "
+			newest := lastSteer + strings.Repeat("d", 1720)
 			if withSteers {
 				state := engine.State{Version: 3, Steers: []string{
 					"first " + strings.Repeat("a", 1640),
 					"second " + strings.Repeat("b", 1640),
 					"third " + strings.Repeat("c", 1640),
-					lastSteer + strings.Repeat("d", 1640),
+					newest,
 				}}
 				claim.State, err = json.Marshal(state)
 				if err != nil {
@@ -1108,7 +1110,7 @@ func TestCompactionMakesFirstChunkWithLongSteersInSmallWindow(t *testing.T) {
 			}
 			if withSteers {
 				if len(first.Steers) != 1 || !strings.HasPrefix(first.Steers[0], lastSteer) ||
-					len(first.Steers[0]) >= 1640 {
+					len(first.Steers[0]) >= len(newest) {
 					t.Fatalf(
 						"steers did not prioritize and truncate the newest correction: %d entries",
 						len(first.Steers),

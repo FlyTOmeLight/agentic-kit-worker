@@ -14,7 +14,6 @@ import (
 
 	"github.com/FlyTOmeLight/agentic-kit-api/pkg/agent"
 	"github.com/FlyTOmeLight/agentic-kit-api/pkg/browserpolicy"
-	"github.com/FlyTOmeLight/agentic-kit-api/pkg/contextbuilder"
 	"github.com/FlyTOmeLight/agentic-kit-api/pkg/durable"
 	"github.com/FlyTOmeLight/agentic-kit-api/pkg/execution"
 	"github.com/FlyTOmeLight/agentic-kit-api/pkg/workspace"
@@ -32,6 +31,8 @@ const (
 	browserScreenshotPath        = "/workspace/.browser-screenshots/screenshot-browser-operation.png"
 	browserScreenshotDisplayPath = browserWorkspace + "/.browser-screenshots/screenshot-browser-operation.png"
 	browserWorkerConfig          = "\n[Browser]\nEnabled = true\n"
+	browserScreenshotEntry       = `written "screenshot-browser-operation.png" "` + browserScreenshotPath + `" (image/png) 254 bytes`
+	browserScreenshotNote        = "[workspace/accessible] " + browserScreenshotEntry
 )
 
 var buildBrowser = adapters.NewBuilder(adapters.BuilderOptions{BrowserEnabled: true}).Build
@@ -190,6 +191,10 @@ func decodeBrowserRequest(t *testing.T, w http.ResponseWriter, r *http.Request, 
 
 func assertBrowserTools(t *testing.T, request subAgentModelRequest, browser, filesystem bool) {
 	t.Helper()
+	if (browser || filesystem) && (!request.hasTool(durable.ListHistoryMessagesToolName) ||
+		!request.hasTool(durable.ReadStepResultToolName)) {
+		t.Error("toolset must mount both history tools")
+	}
 	browserCount := 0
 	for _, tool := range request.Tools {
 		name := tool.Function.Name
@@ -197,7 +202,7 @@ func assertBrowserTools(t *testing.T, request subAgentModelRequest, browser, fil
 			browserCount++
 		}
 		if !filesystem && !strings.HasPrefix(name, durable.BrowserToolPrefix) &&
-			name != durable.ReadStepResultToolName && name != delegateTool {
+			name != durable.ReadStepResultToolName && name != durable.ListHistoryMessagesToolName && name != delegateTool {
 			t.Errorf("unexpected tool %q when filesystem is disabled", name)
 		}
 	}
@@ -346,14 +351,6 @@ func checkScreenshotPersistence(t *testing.T, store *durable.Store, run *durable
 	if got := storedFileArtifacts(t, store, run); !reflect.DeepEqual(got, want) {
 		t.Fatalf("Tool message artifacts = %+v, want %+v", got, want)
 	}
-	var state engine.State
-	if err := json.Unmarshal(run.State, &state); err != nil {
-		t.Fatal(err)
-	}
-	if files := state.ArtifactFiles; len(files) != 1 || files[0].URI != browserScreenshotPath ||
-		files[0].MediaType != "image/png" || files[0].SizeBytes != artifact.SizeBytes || files[0].Action != "written" || !files[0].Accessible {
-		t.Fatalf("Run file index = %+v", files)
-	}
 	var count int64
 	if err := store.DB().
 		Table("agent_message").
@@ -368,8 +365,8 @@ func checkScreenshotPersistence(t *testing.T, store *durable.Store, run *durable
 func TestBrowserScreenshotRecoversReceiptAndIndexesFileAcrossRuns(t *testing.T) {
 	store, _ := testDB(t)
 	fs, center := startBrowserCenter(t, screenshotReceipt(browserScreenshotPath), sdk.SandboxOpSucceeded)
-	modelURL, _ := subAgentModelServer(t, func(call int, request subAgentModelRequest) subAgentModelReply {
-		if call == 1 {
+	modelURL, capture := attachmentModelServer(t, func(i int, _ attachmentModelRequest) subAgentModelReply {
+		if i == 0 {
 			return subAgentModelReply{
 				calls: []schema.ToolCall{subAgentReplyCall(durable.BrowserScreenshotToolName, `{}`)},
 			}
@@ -389,19 +386,20 @@ func TestBrowserScreenshotRecoversReceiptAndIndexesFileAcrossRuns(t *testing.T) 
 		t.Fatalf("browser calls=%d receipt lookups=%d", len(center.browserCalls), center.lookups.Load())
 	}
 	followup := attachmentApplication(t, store, config, agentID, "find the screenshot", fs)
-	snapshot, err := contextbuilder.DecodeSnapshot(contextbuilder.Envelope{
-		Format: followup.ContextSnapshot.Format, PolicyVersion: followup.ContextSnapshot.PolicyVersion,
-		Digest: followup.ContextSnapshot.Digest, Payload: followup.ContextSnapshot.Payload,
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if files := snapshot.Materials.FileIndex; followup.SessionID != first.SessionID || len(files) != 1 ||
+	if files := frozenFileIndex(t, followup); followup.SessionID != first.SessionID || len(files) != 1 ||
 		files[0].URI != browserScreenshotPath || files[0].MediaType != "image/png" || files[0].SizeBytes != 254 ||
 		files[0].Action != "written" || files[0].Accessible {
 		t.Fatalf("follow-up FileIndex in session %s = %+v", followup.SessionID, files)
 	}
 	assertRunCompleted(t, worker, followup)
+	requests := capture()
+	if len(requests) != 3 {
+		t.Fatalf("got %d model requests, want 3", len(requests))
+	}
+	assertLiveFiles(t, requests[1], browserScreenshotNote)
+	if got := pinnedFiles(t, requests[2]); got != "[workspace/historical] "+browserScreenshotEntry {
+		t.Fatalf("wrong historical screenshot pin: %s", got)
+	}
 }
 
 func TestBrowserToolFeedbackAndReview(t *testing.T) {
@@ -443,7 +441,10 @@ func TestBrowserToolFeedbackAndReview(t *testing.T) {
 					}
 					results := request.toolResults()
 					if len(results) != 1 || !strings.Contains(results[0], "INVALID_TOOL_INPUT") ||
-						!strings.Contains(results[0], tc.receipt.Error) {
+						!strings.Contains(
+							results[0],
+							tc.receipt.Error,
+						) || strings.Contains(results[0], "[workspace/") {
 						t.Errorf("tool feedback=%q", results)
 					}
 					return subAgentModelReply{content: "done"}
@@ -499,13 +500,8 @@ func TestBrowserToolFeedbackAndReview(t *testing.T) {
 					center.lookups.Load(),
 				)
 			}
-			var state engine.State
-			if err := json.Unmarshal(
-				done.State,
-				&state,
-			); err != nil || len(state.ArtifactFiles) != 0 ||
-				len(storedFileArtifacts(t, store, run)) != 0 {
-				t.Fatalf("unexpected files in Run or messages: %+v err=%v", state.ArtifactFiles, err)
+			if got := storedFileArtifacts(t, store, run); len(got) != 0 {
+				t.Fatalf("unexpected files in Tool messages: %+v", got)
 			}
 		})
 	}
@@ -885,9 +881,11 @@ func TestBrowserScreenshotReplayAfterWorkerProcessKill(t *testing.T) {
 			}
 		}
 		results := request.toolResults()
-		if len(results) != 2 || !strings.Contains(results[0], browserScreenshotPath) ||
-			results[1] != `{"read":"done"}` {
+		if len(results) != 2 || results[1] != `{"read":"done"}` {
 			t.Errorf("replayed tool results=%q", results)
+		} else if result, note, _ := strings.Cut(results[0], "\n"); !strings.Contains(result, browserScreenshotPath) ||
+			note != browserScreenshotNote {
+			t.Errorf("replayed screenshot result=%q note=%q", result, note)
 		}
 		return subAgentModelReply{content: "recovered"}
 	})

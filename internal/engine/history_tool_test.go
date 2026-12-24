@@ -242,7 +242,6 @@ func TestListHistoryPagesAndReadsHistoricalResult(t *testing.T) {
 func TestListHistoryMountRespectsHistorySlotsAndNames(t *testing.T) {
 	for _, tc := range []struct {
 		name           string
-		v5             bool
 		delegate       bool
 		history        bool
 		staticCount    int
@@ -252,22 +251,16 @@ func TestListHistoryMountRespectsHistorySlotsAndNames(t *testing.T) {
 		wantRead       bool
 	}{
 		{name: "first turn"},
-		{name: "v4 first with tools", staticCount: 1, wantCount: 2, wantRead: true},
-		{name: "v5 first", v5: true},
-		{name: "v5 dialogue", v5: true, history: true, wantCount: 2, wantList: true, wantRead: true},
-		{name: "v5 first with tools", v5: true, staticCount: 1, wantCount: 3, wantList: true, wantRead: true},
-		{name: "v5 full", v5: true, staticCount: 127, wantCount: 128, wantRead: true},
-		{name: "v5 full with delegation", v5: true, staticCount: 126, delegate: true, wantCount: 128, wantRead: true},
-		{name: "v5 custom", v5: true, staticCount: 1, ownHistoryTool: true, wantCount: 2, wantList: true, wantRead: true},
+		{name: "first with tools", staticCount: 1, wantCount: 3, wantList: true, wantRead: true},
+		{name: "full", staticCount: 127, wantCount: 128, wantRead: true},
+		{name: "full with delegation", staticCount: 126, delegate: true, wantCount: 128, wantRead: true},
+		{name: "custom without history", staticCount: 1, ownHistoryTool: true, wantCount: 2, wantList: true, wantRead: true},
 		{name: "dialogue without tool calls", history: true, wantCount: 2, wantList: true, wantRead: true},
 		{name: "128 tools with history", history: true, staticCount: 127, wantCount: 128, wantRead: true},
 		{name: "custom same name", history: true, staticCount: 1, ownHistoryTool: true, wantCount: 2, wantList: true, wantRead: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			store, _ := testDB(t)
-			if tc.v5 {
-				store.WithContextPolicyVersion(contextbuilder.PolicyVersionV5)
-			}
 			url, calls := subAgentModelServer(
 				t,
 				func(_ int, request subAgentModelRequest) subAgentModelReply {

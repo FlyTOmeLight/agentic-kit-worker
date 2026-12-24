@@ -53,7 +53,7 @@ type Summarizer interface {
 
 func (s *execution) compactContext(
 	ctx context.Context, snapshot *contextbuilder.Snapshot, projection durable.ContextProjection,
-	counter contextbuilder.Counter, reactiveAttempt int, targetTokens, targetBytes int64, hardLimit bool,
+	counter contextbuilder.Counter, reactiveAttempt int, hardLimit bool,
 	toolsDigest string, byteTrigger int64,
 ) (durable.ContextProjection, error) {
 	rows := projection.Messages
@@ -93,16 +93,9 @@ func (s *execution) compactContext(
 	}
 
 	historicalCount := len(head)
-	isV5 := snapshot.Policy.Version == contextbuilder.PolicyVersionV5
-	var cut int
-	if isV5 {
-		var err error
-		cut, err = compactionCutV5(rows, hardLimit || reactiveAttempt > 0)
-		if err != nil {
-			return projection, err
-		}
-	} else {
-		cut = compactionCut(rows, counter, reactiveAttempt, targetTokens, targetBytes)
+	cut, err := compactionCut(rows, hardLimit || reactiveAttempt > 0)
+	if err != nil {
+		return projection, err
 	}
 	firstKept := rows[len(rows)-1].Seq + 1
 	if cut < len(rows) {
@@ -182,7 +175,7 @@ func (s *execution) compactContext(
 			call.ID = qualifySummaryStepID(messagePrefix, call.ID)
 		}
 	}
-	summary, err := s.summarizeChunks(ctx, snapshot.Budget, counter, summary, summaryHead, head)
+	summary, err = s.summarizeChunks(ctx, snapshot.Budget, counter, summary, summaryHead, head)
 	if err != nil {
 		if ctx.Err() != nil {
 			return projection, ctx.Err()
@@ -204,9 +197,7 @@ func (s *execution) compactContext(
 	// Save pins before advancing the boundary. A worker lost between these
 	// writes will render the original rows and ignore pins at or after the cut.
 	s.state.mergeCompactionPins(pins, latestSkillPin)
-	if isV5 {
-		s.state.stageCompactedArtifacts(projection.FirstKeptSeq, firstKept, rows[:cut])
-	}
+	s.state.stageCompactedArtifacts(projection.FirstKeptSeq, firstKept, rows[:cut])
 	summary = s.redactor.RedactString(summary)
 	persistCtx, persistCancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
 	defer persistCancel()
@@ -302,7 +293,7 @@ func qualifySummaryStepID(prefix, id string) string {
 // Keep the latest complete batch unless overflow forces us to summarize
 // the only remaining batch. Match durable's boundary checks on the compacted
 // prefix before billing; for partial cuts, rows[cut:] stays uncompacted.
-func compactionCutV5(rows []durable.SessionMessage, allowFull bool) (int, error) {
+func compactionCut(rows []durable.SessionMessage, allowFull bool) (int, error) {
 	pending := make(map[string]bool)
 	cut := len(rows)
 	batches := 0
@@ -346,52 +337,6 @@ func compactionCutV5(rows []durable.SessionMessage, allowFull bool) (int, error)
 		return len(rows), nil
 	}
 	return cut, nil
-}
-
-// Cut only at assistant boundaries with no pending tool results. Always retain
-// the newest tool batch. The first query is carried separately as a pinned block.
-func compactionCut(
-	rows []durable.SessionMessage,
-	counter contextbuilder.Counter,
-	attempt int,
-	tokens, bytes int64,
-) int {
-	var starts []int
-	pending := 0
-	for i, row := range rows {
-		switch row.Role {
-		case "assistant":
-			if pending == 0 {
-				starts = append(starts, i)
-			}
-			pending += len(row.ToolCalls)
-		case "tool":
-			pending--
-		}
-	}
-	if len(starts) == 0 {
-		return len(rows)
-	}
-	divisor := int64(2)
-	if attempt >= 2 {
-		divisor = 1 << attempt
-	}
-	budget := summaryMeasure{tokens: tokens, bytes: bytes}.divide(divisor)
-	var size summaryMeasure
-	cut := starts[len(starts)-1]
-	end := len(rows)
-	for i := len(starts) - 1; i >= 0; i-- {
-		start := starts[i]
-		for _, row := range rows[start:end] {
-			data, _ := json.Marshal(row.Message)
-			size.add(measureSummary(counter, string(data)))
-		}
-		if !size.fits(budget) {
-			break
-		}
-		cut, end = start, start
-	}
-	return cut
 }
 
 type summaryMeasure struct {

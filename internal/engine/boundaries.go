@@ -787,16 +787,11 @@ func (s *execution) wrapTool(next compose.InvokableToolEndpoint) compose.Invokab
 			return nil, err
 		}
 		previousFinal := s.state.Final
-		previousFiles := s.state.ArtifactFiles
 		s.recordReturnDirectly(input.CallID, output.Result)
-		for _, artifact := range artifacts {
-			s.state.ArtifactFiles = indexArtifact(s.state.ArtifactFiles, artifact)
-		}
 		if err = s.store.FinishStepWithArtifacts(
 			ctx, s.run.Lease(), input.CallID, output.Result, artifacts, s.encode(),
 		); err != nil {
 			s.state.Final = previousFinal
-			s.state.ArtifactFiles = previousFiles
 			s.toolError = err
 			return nil, err
 		}

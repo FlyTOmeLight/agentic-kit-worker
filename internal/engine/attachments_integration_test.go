@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/FlyTOmeLight/agentic-kit-api/pkg/contextbuilder"
 	"github.com/FlyTOmeLight/agentic-kit-api/pkg/durable"
 	"github.com/FlyTOmeLight/agentic-kit-api/pkg/execution"
 	"github.com/FlyTOmeLight/agentic-kit-api/pkg/workspace"
@@ -184,6 +185,24 @@ func pinnedFiles(t *testing.T, req attachmentModelRequest) string {
 	}
 	t.Fatal("model request has no files pin")
 	return ""
+}
+
+func assertLiveFiles(t *testing.T, req attachmentModelRequest, want ...string) {
+	t.Helper()
+	var got []string
+	for _, msg := range req.Messages {
+		if msg.Role == "tool" {
+			text := onlyText(t, msg.Content)
+			if _, note, ok := strings.Cut(text, "\n[workspace/"); ok {
+				got = append(got, "[workspace/"+note)
+			}
+		} else if msg.Role == "user" && strings.Contains(string(msg.Content), "[workspace/") {
+			t.Fatalf("live file duplicated in user content: %s", msg.Content)
+		}
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("live file notes = %q, want %q", got, want)
+	}
 }
 
 func assertMediaParts(
@@ -395,7 +414,11 @@ func TestAttachmentOpenAIWireAfterDroppingRounds(t *testing.T) {
 	url, capture := attachmentModelServer(t, func(i int, _ attachmentModelRequest) subAgentModelReply {
 		switch i {
 		case 0:
-			return subAgentModelReply{calls: []schema.ToolCall{subAgentReplyCall("lookup", "{}")}}
+			// Keep the first batch over target even after its tool result becomes a stub.
+			return subAgentModelReply{
+				content: strings.Repeat("looking up ", 300),
+				calls:   []schema.ToolCall{subAgentReplyCall("lookup", "{}")},
+			}
 		case 1:
 			return subAgentModelReply{calls: []schema.ToolCall{
 				subAgentReplyCall("ask_for_clarification", `{"question":"Which page?"}`),
@@ -476,7 +499,7 @@ func TestAttachmentOpenAIWireAfterDroppingRounds(t *testing.T) {
 	}
 	// Leave room for the context intent note and the attachment index after
 	// reaching the proactive compaction threshold.
-	replacement := &engine.Engine{Store: store, Build: adapters.Build, CompactionMaxBytes: 3500}
+	replacement := &engine.Engine{Store: store, Build: adapters.Build, CompactionMaxBytes: 6000}
 	assertRunCompleted(t, replacement, run)
 	requests := capture()
 	if len(requests) != 3 {
@@ -488,8 +511,9 @@ func TestAttachmentOpenAIWireAfterDroppingRounds(t *testing.T) {
 		t.Fatalf("expected original question with image followed by text-only steer: %s", before)
 	}
 	after := requests[2].users()
-	if len(after) != 2 || !strings.Contains(onlyText(t, after[0]), "[Pinned label=\"query\"]\n"+query) ||
-		onlyText(t, after[1]) != query || !strings.Contains(pinnedFiles(t, requests[2]), image.URI) {
+	if len(after) != 3 || !strings.Contains(onlyText(t, after[0]), "[Pinned label=\"query\"]\n"+query) ||
+		!strings.HasPrefix(onlyText(t, after[1]), "[Turn context]") || onlyText(t, after[2]) != query ||
+		!strings.Contains(pinnedFiles(t, requests[2]), image.URI) {
 		t.Fatalf("dropped question must be a text pin with its file index and same-text steer: %s", after)
 	}
 	done, _, events := compressionResult(t, store, run)
@@ -558,10 +582,16 @@ func TestAttachmentOpenAIWireThroughSummary(t *testing.T) {
 		t.Fatalf("summary lost attachment context: %+v", summary)
 	}
 	after := requests[2].users()
-	if len(after) != 2 || onlyText(t, after[1]) != "current question" {
-		t.Fatalf("expected a text-only synthesized question after compaction: %s", after)
+	if len(after) != 2 ||
+		!strings.Contains(onlyText(t, after[0]), "[Pinned label=\"query\"]\ncurrent question\n[/Pinned]") ||
+		!strings.HasPrefix(onlyText(t, after[1]), "[Turn context]") {
+		t.Fatalf("expected a pinned question and separate file index after compaction: %s", after)
 	}
 	pin := pinnedFiles(t, requests[2])
+	if strings.Index(pin, current.URI) > strings.Index(pin, video.URI) ||
+		strings.Index(pin, video.URI) > strings.Index(pin, old.URI) {
+		t.Fatalf("current attachments must precede historical files in submission order: %s", pin)
+	}
 	for _, att := range []durable.Attachment{old, current, video} {
 		if strings.Count(pin, att.URI) != 1 {
 			t.Fatalf("compacted files pin lost or duplicated %q: %s", att.URI, pin)
@@ -622,6 +652,18 @@ func storedFileArtifacts(t *testing.T, store *durable.Store, run *durable.Run) [
 		}
 	}
 	return artifacts
+}
+
+func frozenFileIndex(t *testing.T, run *durable.Run) []contextbuilder.FileIndexEntry {
+	t.Helper()
+	snapshot, err := contextbuilder.DecodeSnapshot(contextbuilder.Envelope{
+		Format: run.ContextSnapshot.Format, PolicyVersion: run.ContextSnapshot.PolicyVersion,
+		Digest: run.ContextSnapshot.Digest, Payload: run.ContextSnapshot.Payload,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return snapshot.Materials.FileIndex
 }
 
 func TestArtifactFilesAIOAcrossTakeoverAndRuns(t *testing.T) {
@@ -743,15 +785,9 @@ func testArtifactFilesAIO(t *testing.T, compact bool) {
 		t.Fatalf("expected worker to stop before the next model request, got %v", err)
 	}
 	saved, state, _ := compressionResult(t, store, run)
-	if saved.Status != durable.Running || len(state.Checkpoint) == 0 || state.InflightModel != nil ||
-		len(state.ArtifactFiles) != 1 || state.ArtifactFiles[0].URI != report ||
-		!state.ArtifactFiles[0].Accessible || state.ArtifactFiles[0].Action != "written" {
-		t.Fatalf(
-			"checkpoint after write: status=%s files=%+v error=%q",
-			saved.Status,
-			state.ArtifactFiles,
-			saved.Error,
-		)
+	if saved.Status != durable.Running || len(state.Checkpoint) == 0 || state.InflightModel != nil {
+		t.Fatalf("checkpoint after write: status=%s checkpoint bytes=%d inflight=%+v error=%q",
+			saved.Status, len(state.Checkpoint), state.InflightModel, saved.Error)
 	}
 	want := []durable.FileArtifact{{Path: report, Name: "report.txt", Provider: "AIO", Action: "written"}}
 	if got := storedFileArtifacts(t, store, run); !reflect.DeepEqual(got, want) {
@@ -774,15 +810,17 @@ func testArtifactFilesAIO(t *testing.T, compact bool) {
 	if got := storedFileArtifacts(t, store, run); !reflect.DeepEqual(got, want) {
 		t.Fatalf("file records after takeover=%+v, want %+v", got, want)
 	}
-	_, state, _ = compressionResult(t, store, run)
-	if len(state.ArtifactFiles) != 2 || state.ArtifactFiles[0].URI != report ||
-		state.ArtifactFiles[0].Action != "edited" || state.ArtifactFiles[1].URI != draft {
-		t.Fatalf("live index should be newest-first and deduplicated: %+v", state.ArtifactFiles)
-	}
 
 	next := attachmentApplication(t, store, config, agentID, "continue the report", fs)
 	if next.SessionID != run.SessionID {
 		t.Fatal("follow-up did not reuse the Session")
+	}
+	wantIndex := []contextbuilder.FileIndexEntry{
+		{URI: report, Name: "report.txt", Source: "workspace", Action: "edited", Accessible: true},
+		{URI: draft, Name: "draft.txt", Source: "workspace", Action: "written", Accessible: true},
+	}
+	if got := frozenFileIndex(t, next); !reflect.DeepEqual(got, wantIndex) {
+		t.Fatalf("follow-up file index = %+v, want %+v", got, wantIndex)
 	}
 	assertRunCompleted(t, worker, next)
 	requests := capture()
@@ -792,13 +830,10 @@ func testArtifactFilesAIO(t *testing.T, compact bool) {
 	writtenPin := `[workspace/accessible] written "report.txt" "` + report + `"`
 	editedPin := `[workspace/accessible] edited "report.txt" "` + report + `"`
 	draftPin := `[workspace/accessible] written "draft.txt" "` + draft + `"`
-	if pin := pinnedFiles(t, requests[1]); pin != writtenPin {
-		t.Fatalf("wrong file pin immediately after takeover: %s", pin)
-	}
-	for _, req := range requests[2:] {
-		if pin := pinnedFiles(t, req); pin != editedPin+"\n"+draftPin {
-			t.Fatalf("wrong live or frozen file pin: %s", pin)
-		}
+	assertLiveFiles(t, requests[1], writtenPin)
+	assertLiveFiles(t, requests[2], writtenPin, draftPin, editedPin)
+	if pin := pinnedFiles(t, requests[3]); pin != editedPin+"\n"+draftPin {
+		t.Fatalf("wrong frozen file pin: %s", pin)
 	}
 }
 
@@ -844,15 +879,15 @@ func TestArtifactFilesCustomWriteFileHasNoFileAction(t *testing.T) {
 			done.Error,
 		)
 	}
-	_, state, _ := compressionResult(t, store, run)
-	if len(state.ArtifactFiles) != 0 || len(storedFileArtifacts(t, store, run)) != 0 {
-		t.Fatalf("custom HTTP tool produced a workspace artifact: %+v", state.ArtifactFiles)
+	if got := storedFileArtifacts(t, store, run); len(got) != 0 {
+		t.Fatalf("custom HTTP tool produced a workspace artifact: %+v", got)
 	}
 	requests := capture()
 	if len(requests) != 2 || len(requests[1].users()) != 1 ||
 		onlyText(t, requests[1].users()[0]) != "use the HTTP tool" {
 		t.Fatalf("unexpected custom-tool requests: %v", requests)
 	}
+	assertLiveFiles(t, requests[1])
 }
 
 func TestArtifactFilesFreshSandboxShowsHistoricalPath(t *testing.T) {
@@ -949,9 +984,7 @@ func TestArtifactFilesFreshSandboxShowsHistoricalPath(t *testing.T) {
 			writes.Load(),
 		)
 	}
-	if pin := pinnedFiles(t, requests[1]); pin != `[workspace/accessible] written "sandbox.txt" "`+filePath+`"` {
-		t.Fatalf("wrong current Sandbox pin: %s", pin)
-	}
+	assertLiveFiles(t, requests[1], `[workspace/accessible] written "sandbox.txt" "`+filePath+`"`)
 	if pin := pinnedFiles(t, requests[2]); pin != `[workspace/historical] written "sandbox.txt" "`+filePath+`"` {
 		t.Fatalf("wrong fresh Sandbox pin: %s", pin)
 	}

@@ -35,7 +35,7 @@ func skillSnapshotEnvelope(
 	t.Helper()
 	envelope, err := contextbuilder.EncodeSnapshot(contextbuilder.Snapshot{
 		MemoryMode: contextbuilder.MemoryOff,
-		Policy:     contextbuilder.Policy{Version: contextbuilder.PolicyVersionV4},
+		Policy:     contextbuilder.Policy{Version: contextbuilder.PolicyVersionV5},
 		Budget:     budget,
 		Materials: contextbuilder.FrozenMaterials{
 			SystemInstruction: "You are helpful.",

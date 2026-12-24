@@ -601,7 +601,7 @@ func compressionSnapshot(t *testing.T, budget contextbuilder.Budget) durable.Con
 	t.Helper()
 	env, err := contextbuilder.EncodeSnapshot(contextbuilder.Snapshot{
 		MemoryMode: contextbuilder.MemoryOff,
-		Policy:     contextbuilder.Policy{Version: contextbuilder.PolicyVersionV4}, Budget: budget,
+		Policy:     contextbuilder.Policy{Version: contextbuilder.PolicyVersionV5}, Budget: budget,
 	})
 	if err != nil {
 		t.Fatal(err)

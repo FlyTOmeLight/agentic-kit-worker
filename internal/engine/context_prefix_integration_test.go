@@ -21,7 +21,7 @@ import (
 	"github.com/FlyTOmeLight/agentic-kit-worker/internal/engine"
 )
 
-func configureV5Snapshot(t *testing.T, run *durable.Run, configure func(*contextbuilder.Snapshot)) {
+func configureContextSnapshot(t *testing.T, run *durable.Run, configure func(*contextbuilder.Snapshot)) {
 	t.Helper()
 	if run.ContextSnapshot.PolicyVersion != contextbuilder.PolicyVersionV5 {
 		t.Fatalf("unexpected policy %q", run.ContextSnapshot.PolicyVersion)
@@ -38,9 +38,8 @@ func configureV5Snapshot(t *testing.T, run *durable.Run, configure func(*context
 	run.ContextSnapshot.Digest, run.ContextSnapshot.Payload = envelope.Digest, envelope.Payload
 }
 
-func TestV5WirePrefixAndToolDefinitions(t *testing.T) {
+func TestWirePrefixAndToolDefinitions(t *testing.T) {
 	store, _ := testDB(t)
-	store.WithContextPolicyVersion(contextbuilder.PolicyVersionV5)
 	t.Setenv("WORKER_ATTACHMENT_TEST_TOKEN", "test")
 	aio := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/v1/sandbox" && r.URL.Path != "/v1/file/write" {
@@ -98,7 +97,7 @@ func TestV5WirePrefixAndToolDefinitions(t *testing.T) {
 		run := attachmentApplication(t, store, config, id, query, workspaceBinding("AIO", aio.URL))
 		claim := claimSubAgentRun(t, store, run.ID)
 		claim.Spec.Skills = []durable.SkillSnapshot{{Name: "review", EntryPath: "SKILL.md"}}
-		configureV5Snapshot(t, claim, func(snapshot *contextbuilder.Snapshot) {
+		configureContextSnapshot(t, claim, func(snapshot *contextbuilder.Snapshot) {
 			snapshot.Materials.SystemInstruction = "fixed system"
 			snapshot.Materials.Skills = []contextbuilder.SkillSummary{
 				{Name: "review", Description: "Review files", EntryPath: "SKILL.md"},
@@ -176,7 +175,7 @@ func TestV5WirePrefixAndToolDefinitions(t *testing.T) {
 }
 
 // Record the same paired decision and tool rows used by the model boundary.
-func addV5Batch(
+func addToolBatch(
 	t *testing.T,
 	store *durable.Store,
 	run *durable.Run,
@@ -219,18 +218,17 @@ func addV5Batch(
 	return messages
 }
 
-func TestV5SingleBatchPressureAndFullCut(t *testing.T) {
+func TestSingleBatchPressureAndFullCut(t *testing.T) {
 	for _, mode := range []string{"proactive", "hard limit", "reactive"} {
 		t.Run(mode, func(t *testing.T) {
 			store, _ := testDB(t)
-			store.WithContextPolicyVersion(contextbuilder.PolicyVersionV5)
 			run := claimSubAgentRun(t, store, submit(t, store, "lookup", durable.ReadOnly).ID)
 			if mode == "hard limit" {
 				run.Spec.Attachments = []durable.Attachment{imageAttachment("source.png")}
 			}
 			input := []*schema.Message{schema.UserMessage(run.Spec.Query)}
 			body := strings.Repeat("evidence", 800)
-			input = addV5Batch(t, store, run, input, body, "a", "b")
+			input = addToolBatch(t, store, run, input, body, "a", "b")
 			summaries := 0
 			worker := &engine.Engine{
 				Store:                           store,
@@ -255,7 +253,7 @@ func TestV5SingleBatchPressureAndFullCut(t *testing.T) {
 			case "reactive":
 				attempt, target = 1, 2500
 			}
-			configureV5Snapshot(t, run, func(snapshot *contextbuilder.Snapshot) {
+			configureContextSnapshot(t, run, func(snapshot *contextbuilder.Snapshot) {
 				snapshot.Budget.MaxInputBytes = limit
 			})
 			out, info, err := engine.PrepareProjectionForTest(t, worker, run, input, attempt, target)
@@ -300,7 +298,7 @@ func TestV5SingleBatchPressureAndFullCut(t *testing.T) {
 			// Read back the state committed alongside the new cursor before appending a batch.
 			saved, _, _ := compressionResult(t, store, run)
 			saved.Spec.Attachments = run.Spec.Attachments
-			input = addV5Batch(t, store, saved, input, "small", "next")
+			input = addToolBatch(t, store, saved, input, "small", "next")
 			next, _, err := engine.PrepareProjectionForTest(t, worker, saved, input, 0, 0)
 			if err != nil || len(next) != len(out)+2 || !reflect.DeepEqual(out, next[:len(out)]) {
 				t.Fatalf("query prefix moved after empty tail: %v -> %v error=%v", out, next, err)
@@ -309,14 +307,13 @@ func TestV5SingleBatchPressureAndFullCut(t *testing.T) {
 	}
 }
 
-func TestV5CompactedArtifactsAfterTakeover(t *testing.T) {
+func TestCompactedArtifactsAfterTakeover(t *testing.T) {
 	store, _ := testDB(t)
-	store.WithContextPolicyVersion(contextbuilder.PolicyVersionV5)
 	run := claimSubAgentRun(t, store, submit(t, store, "lookup", durable.ReadOnly).ID)
 	messages := []*schema.Message{schema.UserMessage(run.Spec.Query)}
 	firstResult := strings.Repeat("one", 1000)
-	messages = addV5Batch(t, store, run, messages, firstResult, "head.txt")
-	messages = addV5Batch(t, store, run, messages, "two", "tail.txt")
+	messages = addToolBatch(t, store, run, messages, firstResult, "head.txt")
+	messages = addToolBatch(t, store, run, messages, "two", "tail.txt")
 	summaries := 0
 	worker := &engine.Engine{
 		Store: store,
@@ -377,7 +374,7 @@ func TestV5CompactedArtifactsAfterTakeover(t *testing.T) {
 	}
 }
 
-func TestV5ProactiveSoftTargetPreservesMemoryAndTurnContextUnderHardLimit(t *testing.T) {
+func TestProactiveSoftTargetPreservesMemoryAndTurnContextUnderHardLimit(t *testing.T) {
 	memBlock := contextbuilder.ContextBlock{
 		Source:   contextbuilder.Source{Kind: contextbuilder.SourceMemory, ID: "mem-1"},
 		Content:  "Remember the production invariant.",
@@ -396,15 +393,14 @@ func TestV5ProactiveSoftTargetPreservesMemoryAndTurnContextUnderHardLimit(t *tes
 
 	t.Run("no progress preserves memory and files intact", func(t *testing.T) {
 		store, _ := testDB(t)
-		store.WithContextPolicyVersion(contextbuilder.PolicyVersionV5)
 		run := claimSubAgentRun(t, store, submit(t, store, "lookup", durable.ReadOnly).ID)
-		configureV5Snapshot(t, run, func(snapshot *contextbuilder.Snapshot) {
+		configureContextSnapshot(t, run, func(snapshot *contextbuilder.Snapshot) {
 			snapshot.MemoryMode = contextbuilder.MemoryRecall
 			snapshot.Materials.Memory = []contextbuilder.ContextBlock{memBlock}
 			snapshot.Materials.FileIndex = seedFiles
 		})
 		input := []*schema.Message{schema.UserMessage(run.Spec.Query)}
-		input = addV5Batch(t, store, run, input, strings.Repeat("payload", 600), "only")
+		input = addToolBatch(t, store, run, input, strings.Repeat("payload", 600), "only")
 		worker := &engine.Engine{
 			Store: store,
 			Summarizer: summaryFunc(func(ctx context.Context, req engine.SummaryInput) (string, error) {
@@ -416,7 +412,7 @@ func TestV5ProactiveSoftTargetPreservesMemoryAndTurnContextUnderHardLimit(t *tes
 			t.Fatal(err)
 		}
 		// Put total in the 85% pressure band (over 80% proactive trigger, well under 100% hard limit).
-		configureV5Snapshot(t, run, func(snapshot *contextbuilder.Snapshot) {
+		configureContextSnapshot(t, run, func(snapshot *contextbuilder.Snapshot) {
 			snapshot.Budget.MaxInputBytes = full.InputBytes * 100 / 85
 		})
 		got, info, err := engine.PrepareProjectionForTest(t, worker, run, input, 0, 0)
@@ -430,16 +426,15 @@ func TestV5ProactiveSoftTargetPreservesMemoryAndTurnContextUnderHardLimit(t *tes
 
 	t.Run("compacted batch still above 50pct soft target keeps memory and files", func(t *testing.T) {
 		store, _ := testDB(t)
-		store.WithContextPolicyVersion(contextbuilder.PolicyVersionV5)
 		run := claimSubAgentRun(t, store, submit(t, store, "lookup", durable.ReadOnly).ID)
-		configureV5Snapshot(t, run, func(snapshot *contextbuilder.Snapshot) {
+		configureContextSnapshot(t, run, func(snapshot *contextbuilder.Snapshot) {
 			snapshot.MemoryMode = contextbuilder.MemoryRecall
 			snapshot.Materials.Memory = []contextbuilder.ContextBlock{memBlock}
 			snapshot.Materials.FileIndex = seedFiles
 		})
 		input := []*schema.Message{schema.UserMessage(run.Spec.Query)}
-		input = addV5Batch(t, store, run, input, strings.Repeat("head", 500), "early")
-		input = addV5Batch(t, store, run, input, strings.Repeat("tail", 1200), "recent")
+		input = addToolBatch(t, store, run, input, strings.Repeat("head", 500), "early")
+		input = addToolBatch(t, store, run, input, strings.Repeat("tail", 1200), "recent")
 		summaries := 0
 		worker := &engine.Engine{
 			Store: store,
@@ -454,7 +449,7 @@ func TestV5ProactiveSoftTargetPreservesMemoryAndTurnContextUnderHardLimit(t *tes
 		}
 		// Hard limit ~110% of full so after compacting the smaller early batch, the kept recent
 		// batch (~65% of hard limit) stays above the 50% soft target while fitting under the hard limit.
-		configureV5Snapshot(t, run, func(snapshot *contextbuilder.Snapshot) {
+		configureContextSnapshot(t, run, func(snapshot *contextbuilder.Snapshot) {
 			snapshot.Budget.MaxInputBytes = full.InputBytes * 100 / 88
 		})
 		got, info, err := engine.PrepareProjectionForTest(t, worker, run, input, 0, 0)
@@ -476,16 +471,15 @@ func TestV5ProactiveSoftTargetPreservesMemoryAndTurnContextUnderHardLimit(t *tes
 
 	t.Run("soft summary failure below breaker keeps prefix intact under hard limit", func(t *testing.T) {
 		store, _ := testDB(t)
-		store.WithContextPolicyVersion(contextbuilder.PolicyVersionV5)
 		run := claimSubAgentRun(t, store, submit(t, store, "lookup", durable.ReadOnly).ID)
-		configureV5Snapshot(t, run, func(snapshot *contextbuilder.Snapshot) {
+		configureContextSnapshot(t, run, func(snapshot *contextbuilder.Snapshot) {
 			snapshot.MemoryMode = contextbuilder.MemoryRecall
 			snapshot.Materials.Memory = []contextbuilder.ContextBlock{memBlock}
 			snapshot.Materials.FileIndex = seedFiles
 		})
 		input := []*schema.Message{schema.UserMessage(run.Spec.Query)}
-		input = addV5Batch(t, store, run, input, strings.Repeat("head", 500), "early")
-		input = addV5Batch(t, store, run, input, strings.Repeat("tail", 500), "recent")
+		input = addToolBatch(t, store, run, input, strings.Repeat("head", 500), "early")
+		input = addToolBatch(t, store, run, input, strings.Repeat("tail", 500), "recent")
 		summaries := 0
 		worker := &engine.Engine{
 			Store: store,
@@ -501,7 +495,7 @@ func TestV5ProactiveSoftTargetPreservesMemoryAndTurnContextUnderHardLimit(t *tes
 		if err != nil {
 			t.Fatal(err)
 		}
-		configureV5Snapshot(t, run, func(snapshot *contextbuilder.Snapshot) {
+		configureContextSnapshot(t, run, func(snapshot *contextbuilder.Snapshot) {
 			snapshot.Budget.MaxInputBytes = full.InputBytes * 100 / 85
 		})
 		got, info, err := engine.PrepareProjectionForTest(t, worker, run, input, 0, 0)

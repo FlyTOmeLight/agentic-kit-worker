@@ -56,10 +56,9 @@ type PendingCompaction struct {
 }
 
 type State struct {
-	PendingCompaction        *PendingCompaction              `json:"pendingCompaction,omitempty"`
-	SamePrefixDisabledForRun bool                            `json:"samePrefixDisabledForRun,omitempty"`
-	CompactedArtifacts       []compactedArtifactIndex        `json:"compactedArtifacts,omitempty"`
-	ArtifactFiles            []contextbuilder.FileIndexEntry `json:"artifactFiles,omitempty"`
+	PendingCompaction        *PendingCompaction       `json:"pendingCompaction,omitempty"`
+	SamePrefixDisabledForRun bool                     `json:"samePrefixDisabledForRun,omitempty"`
+	CompactedArtifacts       []compactedArtifactIndex `json:"compactedArtifacts,omitempty"`
 
 	UsageAnchor                *UsageAnchor       `json:"usageAnchor,omitempty"`
 	SummaryConsecutiveFailures int                `json:"summaryConsecutiveFailures,omitempty"`

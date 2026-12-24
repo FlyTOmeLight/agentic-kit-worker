@@ -43,7 +43,7 @@ func hasDirectMedia(messages []contextbuilder.Message) bool {
 func (s *execution) allowsSamePrefix(snapshot *contextbuilder.Snapshot) bool {
 	_, supported := s.summarizer.(SamePrefixSummarizer)
 	return supported && s.compactionSamePrefixEnabled && !s.state.SamePrefixDisabledForRun &&
-		snapshot.Policy.Version == contextbuilder.PolicyVersionV5 && len(snapshot.Materials.Memory) == 0
+		len(snapshot.Materials.Memory) == 0
 }
 
 func (s *execution) prefixToolsDigest(snapshot *contextbuilder.Snapshot, tools []contextbuilder.ToolDefinition) string {
@@ -126,7 +126,7 @@ func (p *dispatchedPrefix) covers(rows []durable.SessionMessage, cut int) bool {
 	if !p.HasExactCoverage || len(p.CoveredSeqs) != cut || cut >= len(rows) {
 		return false
 	}
-	// compactionCutV5 already validated complete, paired batches. Check both
+	// compactionCut already validated complete, paired batches. Check both
 	// sides against the actual dispatch, including every ID in parallel calls.
 	for i, row := range rows {
 		covered := i < cut
